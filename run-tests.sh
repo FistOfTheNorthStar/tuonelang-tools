@@ -2,8 +2,8 @@
 # run-tests.sh — the validation suite for tuonelang-python-tools.
 #
 #   ./run-tests.sh          front end, specs, formatting, the native Argon2,
-#                           X.509, settings, rate-limit, inflate, zip, and numpy
-#                           oracles, and the HTTP, web, and TLS loopback oracles
+#                           X.509, settings, rate-limit, inflate, zip, numpy, and
+#                           Celery oracles, and the HTTP, web, and TLS loopback oracles
 #                           (no network)
 #   ./run-tests.sh --live   also resolve real names against a public DNS
 #                           server, fetch from public HTTP servers, complete
@@ -125,6 +125,12 @@ NUMPY_SRC=(src/numpy/ieee.tuo src/numpy/dtype.tuo src/numpy/ndarray.tuo src/nump
            src/numpy/reduce.tuo src/numpy/sort.tuo src/numpy/fixture.tuo src/numpy/demo.tuo
            src/std_str.tuo)
 
+# The Celery engine: task states, routing, the broker, workers, beat, and the
+# monitoring API. Built-in std only; no vendored modules.
+CELERY_SRC=(src/celery/task.tuo src/celery/routing.tuo src/celery/broker.tuo
+            src/celery/registry.tuo src/celery/beat.tuo src/celery/worker.tuo
+            src/celery/stats.tuo src/celery/api.tuo src/celery/engine.tuo)
+
 failed=0
 step() { printf '\n=== %s ===\n' "$1"; }
 check() { if [ "$1" -eq 0 ]; then echo "PASS $2"; else echo "FAIL $2"; failed=1; fi }
@@ -222,11 +228,18 @@ step "Numpy: front end (check)"
 step "Numpy: specs (verify), all 488 captured numpy expressions reproduced"
 "$TUO" verify "${NUMPY_SRC[@]}"; check $? "numpy verify"
 
+step "Celery: front end (check)"
+"$TUO" check "${CELERY_SRC[@]}" examples/celery.tuo; check $? "celery check"
+"$TUO" check "${CELERY_SRC[@]}" examples/celery_serve.tuo; check $? "celery serve check"
+
+step "Celery: specs (verify)"
+"$TUO" verify "${CELERY_SRC[@]}"; check $? "celery verify"
+
 # Only this crate's own sources. The vendored std_*.tuo are verbatim catalog
 # copies and are deliberately not reformatted — they must stay byte-identical
 # to `crates/tuo-stdlib/src/std/` — and src/pg, src/db are tuonelang-db's.
 step "Formatting"
-"$TUO" fmt --check src/dns/*.tuo src/argon2/*.tuo src/redis/*.tuo src/http/*.tuo src/web/*.tuo src/tls/*.tuo src/x509/*.tuo src/ec/*.tuo src/rsa/*.tuo src/crypto/*.tuo src/sql/*.tuo src/s3/*.tuo src/log/*.tuo src/sentry/*.tuo src/jinja/*.tuo src/dotenv/*.tuo src/settings/*.tuo src/ratelimit/*.tuo src/inflate/*.tuo src/zip/*.tuo src/numpy/*.tuo examples/*.tuo; check $? "fmt --check"
+"$TUO" fmt --check src/dns/*.tuo src/argon2/*.tuo src/redis/*.tuo src/http/*.tuo src/web/*.tuo src/tls/*.tuo src/x509/*.tuo src/ec/*.tuo src/rsa/*.tuo src/crypto/*.tuo src/sql/*.tuo src/s3/*.tuo src/log/*.tuo src/sentry/*.tuo src/jinja/*.tuo src/dotenv/*.tuo src/settings/*.tuo src/ratelimit/*.tuo src/inflate/*.tuo src/zip/*.tuo src/numpy/*.tuo src/celery/*.tuo examples/*.tuo; check $? "fmt --check"
 
 # The RFC 9106 tags and the backend's own 64 MiB hash exceed the spec
 # sandbox's instruction fuel, so they are asserted natively. No network.
@@ -320,6 +333,12 @@ else
   echo "numpy sqrt exited $rc — that many roots disagreed"
   check 1 "numpy sqrt"
 fi
+
+# The serial engine and a pool of OS threads drain the same workload; the
+# pool must reproduce the serial answer. Exits 0 when they agree.
+step "Celery: native oracle (serial engine against the thread pool)"
+"$TUO" run examples/celery.tuo "${CELERY_SRC[@]}"
+check $? "celery oracle (pool agreed with the model)"
 
 # The HTTP server and client prove each other over loopback, in one process.
 step "HTTP: loopback oracle (server and client in one process)"

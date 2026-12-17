@@ -18,7 +18,7 @@ SHA-256/HMAC/PBKDF2, `std::bignum`, `std::json`, `std::fs`, `std::sync`,
 | Repo | Replaces | State |
 |---|---|---|
 | [`tuonelang-db`](../tuonelang-db) | `psycopg2` / `asyncpg` + a vector store | PostgreSQL v3 wire protocol over raw TCP; 130 specs |
-| [`tuolang-celery`](../tuolang-celery) | `celery` + `redis` broker | queue engine, routing, retries, beat; 57 specs |
+| this repo, `celery` | `celery` + `redis` broker | queue engine, routing, retries, beat, monitoring API; 57 specs; moved in from `tuolang-celery` |
 | this repo, `dns` | `socket.getaddrinfo` | stub resolver over UDP; 82 specs; resolves real names |
 | this repo, `argon2` | `passlib[argon2]` | Argon2id/i/d + BLAKE2b + PHC strings; 125 specs; verifies the backend's own hashes |
 | this repo, `redis` | `redis` | RESP2 client, the backend's commands, `redis://` URLs; 40 specs; 35 live checks against Redis 7 |
@@ -137,7 +137,7 @@ Achievable on v0 as it stands, in rough order of value-per-effort.
 
 | Port | Replaces | Notes |
 |---|---|---|
-| **Redis client** — ✅ done | `redis` | RESP2 over TCP, spec'd against bytes a real server sent; the transport `tuolang-celery` lacked, which still models the broker in memory until its message envelope is written over this client. |
+| **Redis client** — ✅ done | `redis` | RESP2 over TCP, spec'd against bytes a real server sent; the transport the `celery` port lacked, which still models the broker in memory until its message envelope is written over this client. |
 | **Structured logging + Sentry** — ✅ done | `sentry-sdk` | Needs only JSON + HTTP. Error capture, breadcrumbs, envelope format. Done 2026-09-22 as `log` and `sentry`: pinned to CPython's `logging` output and to 7 envelopes sentry-sdk 2.69 serialized, with the logging integration's breadcrumbs and events. |
 | **JWT / JOSE** — not needed | (assumed part of your auth) | The backend's tokens are opaque random rows (`secrets.token_urlsafe`), not JWTs; no dependency to replace. HMAC-SHA256 exists should that change. |
 | **S3 client** — ✅ done | `boto3` | You only use Cloudflare R2. SigV4 signing is pure HMAC-SHA256 — already available. A tiny, targeted client beats all of boto3. Done 2026-09-22 as `s3`: the seven calls the backend makes, pinned to 22 requests captured from boto3 with a frozen clock, and a 35-check live oracle against MinIO. |
@@ -170,7 +170,7 @@ Be honest about these rather than half-porting them.
 
 1. ✅ **DNS** — small, unblocks name resolution, proves the UDP primitives.
 2. ✅ **Argon2** — small, self-contained, RFC test vectors, real security value.
-3. ✅ **Redis client** — the transport `tuolang-celery` needs to talk to a real broker.
+3. ✅ **Redis client** — the transport the `celery` port needs to talk to a real broker.
 4. ✅ **HTTP/1.1** — the backbone of everything outbound and inbound.
 5. ✅ **TLS 1.3** — the client, and the chain validation that makes it
    reach Stripe, R2, and Sentry.
