@@ -429,9 +429,10 @@ length one counts as the last. Lengths from 1 to 1031, and every axis of
 `sqrt` is the binary64 operation rounded to binary32. That is exact
 because 53 ≥ 2·24 + 2. The runtime has no bit-cast, so `numpy::ieee`
 takes a float apart arithmetically to read and write the patterns the
-fixture holds. `std::math::sqrt` iterates Newton's method to a tolerance
-and returns 0 for negative input, so `sqrt` is computed here from the
-significand, digit by digit, and rounded once. `int64` to float32 is
+fixture holds. `sqrt` is `std::float::sqrt`, the hardware's correctly
+rounded root (ADR-0029), held to a digit-by-digit reference;
+`std::math::sqrt` returns 0 for negative input, where numpy returns NaN.
+`int64` to float32 is
 also rounded once, never through float64: `2**62 + 2**38 + 1` tells the
 difference.
 
@@ -478,39 +479,48 @@ the indices differently from a stable `argsort`.
 
 `examples/numpy_bench.tuo` and `examples/numpy_bench.py` run the same
 workloads on the same inputs. Each prints a checksum of its result, and
-the checksums agree. These are best-of-three times in microseconds, with
+the checksums agree. These are best-of-five times in microseconds, with
 the port and numpy run interleaved on the same loaded machine. The port
-was compiled with `tuo --release` from tuonelang `ed6e090`; torch is
+was compiled with `tuo --release` from tuonelang `1ccbfd2`; torch is
 2.14, on one thread.
 
 | Workload | Port | numpy | torch, `matching.py` |
 |---|---|---|---|
-| sum, 1M float32 | 423 | 111 | |
-| add, 1M + 1M float32 | 1,488 | 97 | |
-| sqrt, 1M float32 | 13,944 | 127 | |
-| multiply, 1000×1000 by a row, float64 | 1,580 | 297 | |
-| sum along axis 0, 1000×1000 float32 | 527 | 66 | |
-| stable argsort, 100k float64 | 9,945 | 6,352 | |
-| matching, 6 applicants × 12 questions | **9** | 15 | 57 |
-| matching, 1,000 × 50 | 5,274 | 1,241 | 6,373 |
-| matching, 10,000 × 50 | 54,821 | 13,322 | 66,503 |
+| sum, 1M float32 | 352 | 97 | |
+| add, 1M + 1M float32 | 881 | 89 | |
+| sqrt, 1M float32 | 639 | 113 | |
+| multiply, 1000×1000 by a row, float64 | 1,102 | 218 | |
+| sum along axis 0, 1000×1000 float32 | 482 | 59 | |
+| stable argsort, 100k float64 | 8,626 | 5,533 | |
+| matching, 6 applicants × 12 questions | **7** | 14 | 51 |
+| matching, 1,000 × 50 | 3,399 | 1,109 | 5,786 |
+| matching, 10,000 × 50 | 36,683 | 11,795 | 63,458 |
 
 On the backend's real workload the port is faster than the torch code it
 would replace at every size. At the size a job posting usually has it is
 faster than numpy too, because numpy's per-call overhead dominates there.
-On large arrays numpy's SIMD loops win by 4 to 15 times, and by about 100
-on `sqrt`:
-- **`sqrt`.** tuonelang has no square-root instruction, and the
-  catalog's `std::math::sqrt` is not exact. Each root is therefore a
-  Newton estimate plus an exact integer correction: about 14 ns, where
-  `fsqrt` takes under 1. `examples/numpy_sqrt.tuo` checks it against the
-  digit-by-digit reference (`sqrt_digits`, five times slower) on 43
-  million roots: every float32, every float32 subnormal, and 18 million
-  doubles, some built next to a rounding midpoint.
+On large arrays numpy's SIMD loops win by 3 to 10 times:
+- **`sqrt`.** Each root is `std::float::sqrt`, the hardware's correctly
+  rounded instruction (tuonelang `db2009b`, ADR-0029). It replaced a
+  Newton estimate with an exact integer correction, and took this row
+  from 12,089 µs to 1,148 and the 10,000-applicant match from 47,104 to
+  40,717, timed interleaved on the same compiler. No guard runs
+  before it: IEEE fixes zeros and infinities, and which NaN a negative
+  gives is not observable here, while a sign test mispredicted on every
+  other element of a mixed-sign array and cost five times the root.
+  `examples/numpy_sqrt.tuo` checks it against the digit-by-digit
+  reference (`sqrt_digits`) on 43 million roots: every float32, every
+  float32 subnormal, and 18 million doubles, some built next to a
+  rounding midpoint.
 - **Elementwise loops.** These walk the output a row at a time: the
   broadcasting odometer moves once per row, and operands in the
-  operation's own dtype are read without conversion. float32 is still
-  stored as 8-byte floats.
+  operation's own dtype are read without conversion. Each operation has
+  its own inner loop, chosen once per row. Chosen per element, the
+  choice cost as much as the arithmetic: LLVM neither unswitched the
+  loop nor inlined a helper called with a literal operation. Choosing it
+  outside took `add` from 1,254 µs to 881, `sqrt` from 1,062 to 639, and
+  `multiply` from 1,499 to 1,102, timed interleaved on the same
+  compiler. float32 is still stored as 8-byte floats.
 - **Sums.** Sums along an outer axis run in memory order, which adds to
   each output in the same order as walking its column.
 - **`argsort`.** Its two index buffers are reused from row to row, runs
@@ -519,9 +529,14 @@ on `sqrt`:
 
 The rest belongs to the compiler. tuonelang `41dc662` (real GEPs in LLVM
 lowering) took a `push(get + get)` loop from 3,450 to 739 µs per million
-elements, faster than a C `realloc` loop. What remains is a
-correctly rounded `sqrt` intrinsic, float bit casts, the cost of a struct
-advanced through a `mut` parameter in a hot loop, and `Array[F32]`.
+elements, faster than a C `realloc` loop. On this benchmark, measured interleaved
+against a mid-September `tuo`, `981e71f` (no stack growth in
+release-build loops) took `add` and `multiply` from about 3,800 µs to
+1,550. `41dc662` took the axis-0 sum from 655 to 518. The move off LLVM 19
+(`0cf8032`) took the Newton `sqrt` the port used then from 15,519 to
+13,356. `ab14b19` (the program optimized as a whole) took a further 4 to
+9% off `add`, that `sqrt`, `argsort`, and matching. What remains is float bit casts, the cost of a
+struct advanced through a `mut` parameter in a hot loop, and `Array[F32]`.
 
 ### A finding in the backend
 
@@ -562,8 +577,8 @@ Three things in the toolchain shaped the code:
   from the negative side.
 - `given` and `take` are keywords, so `take` is `take_` here, as `where`
   is `where_`.
-- `std::math` is not usable for numpy's semantics (Newton `sqrt`,
-  half-away `round`, `floor` through `Int`), so `numpy::ieee` replaces
+- `std::math` is not usable for numpy's semantics (`sqrt` of a negative
+  is 0, half-away `round`, `floor` through `Int`), so `numpy::ieee` replaces
   what it needs.
 
 ---
