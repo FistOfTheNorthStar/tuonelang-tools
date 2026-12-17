@@ -11,10 +11,10 @@
 // exact whenever the result is representable, and a significand under
 // 2^53 converts to and from `Int` exactly.
 //
-// The square root is the one operation the catalog's `std::math` does not
-// give correctly (it iterates Newton's method to a tolerance); `sqrt` here
-// computes the root of the significand digit by digit and rounds it once,
-// as the hardware instruction numpy calls does.
+// The square root is the hardware's: `sqrt` is `std::float::sqrt`, the
+// correctly rounded instruction numpy calls too. `sqrt_digits`
+// computes the root of the significand digit by digit and rounds it once;
+// it is the reference `examples/numpy_sqrt.tuo` holds `sqrt` to.
 
 module numpy::ieee;
 
@@ -429,84 +429,25 @@ pub fn negate(take x: Float) -> Float {
 /// The correctly rounded square root: NaN for a negative `x`, `x` itself
 /// for a zero (keeping its sign), an infinity, or NaN.
 ///
-/// `x` is scaled by a power of four into `[1, 4)`, so the root's scale is
-/// the matching power of two; three Newton steps from a quadratic fit
-/// bring the root to within a unit or so of double precision; and an
-/// exact integer test settles it. With `F = f * 2^52`, the candidate
-/// significand `q` is the nearest integer to `sqrt(F * 2^52)` exactly when
-/// `-q < F * 2^52 - q^2 <= q` (no tie: `(q + 1/2)^2` is never an integer),
-/// and that difference is computed exactly from 26-bit halves of `q`.
-/// `sqrt_digits` is the slow reference it is checked against.
+/// This is `std::float::sqrt`, IEEE 754's correctly rounded root as the
+/// hardware computes it (ADR-0029), which is what numpy calls. IEEE fixes
+/// the result exactly for zeros and infinities. It leaves which NaN comes
+/// out to the hardware, and no NaN's bits are observable here (see
+/// `signbit`), so nothing is settled by hand: a guard on the sign was a
+/// mispredicted branch for every other element of a mixed-sign array, and
+/// cost five times the root. `sqrt_digits` is the slow reference it is
+/// checked against.
 ///
 /// # Example
 /// ```tuo
 /// let r = numpy::ieee::sqrt(2.0); // 1.4142135623730951
 /// ```
 pub fn sqrt(take x: Float) -> Float {
-    if is_nan(x) || x == 0.0 {
-        return x;
-    }
-    if x < 0.0 {
-        return nan();
-    }
-    if x > max64() {
-        return x;
-    }
-    // x = f * 4^k with f in [1, 4), and s = 2^k.
-    var f = x;
-    var s = 1.0;
-    if f >= 4.0 {
-        var step = 256;
-        while step >= 1 {
-            if f >= up(2 * step) {
-                f = f * down(2 * step);
-                s = s * up(step);
-            }
-            step = step / 2;
-        }
-    } else if f < 1.0 {
-        if f * up(512) < 4.0 {
-            f = f * up(512);
-            s = s * down(256);
-        }
-        var step = 256;
-        while step >= 1 {
-            if f * up(2 * step) < 4.0 {
-                f = f * up(2 * step);
-                s = s * down(step);
-            }
-            step = step / 2;
-        }
-    }
-    var g = 0.5349632742383923 + f * (0.5129962111754349 - 0.037414034827730494 * f);
-    g = 0.5 * (g + f / g);
-    g = 0.5 * (g + f / g);
-    g = 0.5 * (g + f / g);
-    let big = (f * 4503599627370496.0) as Int;
-    var q = (g * 4503599627370496.0) as Int;
-    var settled = false;
-    var tries = 0;
-    while !settled && tries < 8 {
-        let a = q >> 26;
-        let b = q & 67108863;
-        let t = 2 * a * b;
-        let low = b * b + (t & 67108863) * 67108864;
-        let high = a * a + (t >> 26) + (low >> 52);
-        let d = (big - high) * 4503599627370496 - (low & 4503599627370495);
-        if d > q {
-            q = q + 1;
-        } else if d <= 0 - q {
-            q = q - 1;
-        } else {
-            settled = true;
-        }
-        tries = tries + 1;
-    }
-    (q as Float) * 2.220446049250313e-16 * s
+    std::float::sqrt(x)
 }
 
 /// The correctly rounded square root computed digit by digit — the
-/// reference `sqrt` is checked against, and a fifth of its speed.
+/// reference `sqrt` is checked against.
 ///
 /// The significand, made even in its exponent, is the radicand of a
 /// binary digit-by-digit root to 54 bits; the 54th bit rounds. A tie

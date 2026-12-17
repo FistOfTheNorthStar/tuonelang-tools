@@ -498,6 +498,88 @@ fn push_bool(mut out: numpy::ndarray::NdArray, take b: Bool) {
     }
 }
 
+/// Arithmetic operation `op` (0 to 3 for `+ - * /`, 4 `maximum`, 5 and
+/// above `minimum`) over the rows `w` walks, `inner` elements to a row,
+/// the operands advancing by `ia` and `ib` within one; each result rounded
+/// to binary32 when `rounds`.
+///
+/// The operation is chosen once per row, not per element (see
+/// `float_map`), and the row's offsets are copied out of `w` so that they
+/// stay in registers rather than being read back through it.
+fn float_rows(in a: Array[Float], in b: Array[Float], mut w: Walk, take n: Int, take inner: Int, take ia: Int, take ib: Int, take op: Int, take rounds: Bool) -> Array[Float] {
+    var out = std::array::empty();
+    var k = 0;
+    while k < n {
+        var pa = w.oa;
+        var pb = w.ob;
+        var j = 0;
+        if op == 0 {
+            while j < inner {
+                var r = std::array::get(a, pa) + std::array::get(b, pb);
+                if rounds {
+                    r = numpy::ieee::round32(r);
+                }
+                std::array::push(out, r);
+                pa = pa + ia;
+                pb = pb + ib;
+                j = j + 1;
+            }
+        } else if op == 1 {
+            while j < inner {
+                var r = std::array::get(a, pa) - std::array::get(b, pb);
+                if rounds {
+                    r = numpy::ieee::round32(r);
+                }
+                std::array::push(out, r);
+                pa = pa + ia;
+                pb = pb + ib;
+                j = j + 1;
+            }
+        } else if op == 2 {
+            while j < inner {
+                var r = std::array::get(a, pa) * std::array::get(b, pb);
+                if rounds {
+                    r = numpy::ieee::round32(r);
+                }
+                std::array::push(out, r);
+                pa = pa + ia;
+                pb = pb + ib;
+                j = j + 1;
+            }
+        } else if op == 3 {
+            while j < inner {
+                var r = std::array::get(a, pa) / std::array::get(b, pb);
+                if rounds {
+                    r = numpy::ieee::round32(r);
+                }
+                std::array::push(out, r);
+                pa = pa + ia;
+                pb = pb + ib;
+                j = j + 1;
+            }
+        } else {
+            while j < inner {
+                let x = std::array::get(a, pa);
+                let y = std::array::get(b, pb);
+                var r = float_min(x, y);
+                if op == 4 {
+                    r = float_max(x, y);
+                }
+                if rounds {
+                    r = numpy::ieee::round32(r);
+                }
+                std::array::push(out, r);
+                pa = pa + ia;
+                pb = pb + ib;
+                j = j + 1;
+            }
+        }
+        advance(w);
+        k = k + inner;
+    }
+    out
+}
+
 /// `op` applied elementwise to `a` and `b`, broadcast.
 ///
 /// # Example
@@ -536,35 +618,7 @@ pub fn binary(in a: numpy::ndarray::NdArray, in b: numpy::ndarray::NdArray, take
     // Float operands already in the operation's dtype — the common case —
     // are read directly, in a loop with nothing else to decide.
     if numpy::dtype::is_float(dtype) && !is_comparison(op) && a.dtype == dtype && b.dtype == dtype {
-        var k = 0;
-        while k < n {
-            var j = 0;
-            while j < inner {
-                let x = std::array::get(a.floats, w.oa + j * ia);
-                let y = std::array::get(b.floats, w.ob + j * ib);
-                var r = 0.0;
-                if op == 0 {
-                    r = x + y;
-                } else if op == 1 {
-                    r = x - y;
-                } else if op == 2 {
-                    r = x * y;
-                } else if op == 3 {
-                    r = x / y;
-                } else if op == 4 {
-                    r = float_max(x, y);
-                } else {
-                    r = float_min(x, y);
-                }
-                if dtype == 2 {
-                    r = numpy::ieee::round32(r);
-                }
-                std::array::push(out.floats, r);
-                j = j + 1;
-            }
-            advance(w);
-            k = k + inner;
-        }
+        out.floats = float_rows(a.floats, b.floats, w, n, inner, ia, ib, op, dtype == 2);
         return out;
     }
     var k = 0;
@@ -651,32 +705,64 @@ pub fn op_sqrt() -> Int {
     2
 }
 
-fn float_unary(take op: Int, take x: Float, take dtype: Int) -> Float {
-    var r = x;
+/// Unary operation `op` (see `op_sqrt`; 6 and above are `ceil`) applied to
+/// the first `n` of `xs`, each result rounded to binary32 when `rounds`.
+///
+/// The operation is chosen once, outside the loop: chosen per element, the
+/// choice cost as much as a square root, and LLVM neither unswitched the
+/// loop nor inlined this function at a call naming the operation. `rint`,
+/// `floor`, and `ceil` share a loop, being dearer than the choice.
+fn float_map(in xs: Array[Float], take n: Int, take op: Int, take rounds: Bool) -> Array[Float] {
+    var out = std::array::empty();
+    var i = 0;
     if op == 0 {
-        return numpy::ieee::negate(x);
-    }
-    if op == 1 {
-        if numpy::ieee::signbit(x) {
-            return numpy::ieee::negate(x);
+        while i < n {
+            std::array::push(out, numpy::ieee::negate(std::array::get(xs, i)));
+            i = i + 1;
         }
-        return x;
-    }
-    if op == 2 {
-        r = numpy::ieee::sqrt(x);
+    } else if op == 1 {
+        while i < n {
+            let x = std::array::get(xs, i);
+            if numpy::ieee::signbit(x) {
+                std::array::push(out, numpy::ieee::negate(x));
+            } else {
+                std::array::push(out, x);
+            }
+            i = i + 1;
+        }
+    } else if op == 2 {
+        while i < n {
+            var r = numpy::ieee::sqrt(std::array::get(xs, i));
+            if rounds {
+                r = numpy::ieee::round32(r);
+            }
+            std::array::push(out, r);
+            i = i + 1;
+        }
     } else if op == 3 {
-        r = x * x;
-    } else if op == 4 {
-        return numpy::ieee::rint(x);
-    } else if op == 5 {
-        return numpy::ieee::floor(x);
+        while i < n {
+            let x = std::array::get(xs, i);
+            var r = x * x;
+            if rounds {
+                r = numpy::ieee::round32(r);
+            }
+            std::array::push(out, r);
+            i = i + 1;
+        }
     } else {
-        return numpy::ieee::ceil(x);
+        while i < n {
+            let x = std::array::get(xs, i);
+            if op == 4 {
+                std::array::push(out, numpy::ieee::rint(x));
+            } else if op == 5 {
+                std::array::push(out, numpy::ieee::floor(x));
+            } else {
+                std::array::push(out, numpy::ieee::ceil(x));
+            }
+            i = i + 1;
+        }
     }
-    if dtype == 2 {
-        return numpy::ieee::round32(r);
-    }
-    r
+    out
 }
 
 /// `op` (see `op_sqrt`) applied elementwise to `a`.
@@ -736,11 +822,7 @@ pub fn unary(in a: numpy::ndarray::NdArray, take op: Int) -> numpy::ndarray::NdA
         return out;
     }
     var out = numpy::ndarray::build(a.dtype, shape, std::array::empty(), std::array::empty());
-    var i = 0;
-    while i < n {
-        std::array::push(out.floats, float_unary(op, std::array::get(a.floats, i), a.dtype));
-        i = i + 1;
-    }
+    out.floats = float_map(a.floats, n, op, a.dtype == 2 && (op == 2 || op == 3));
     out
 }
 

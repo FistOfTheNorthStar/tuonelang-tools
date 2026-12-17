@@ -14,12 +14,13 @@
 // drops the bits it pushes out rather than trapping (the language brief
 // pins this). Only `+`, `*`, and `>>` need help, and that help is below.
 //
-// WHY MULTIPLICATION IS SPLIT INTO 16-BIT HALVES. Argon2's `GB` multiplies
-// the low 32 bits of two words. The product of two 32-bit values needs 64
-// bits and can set the sign bit, which a signed `*` reports as overflow. Four
-// 16-by-16 products never exceed 32 bits each, and their shifted sum is taken
-// through `add64`, so the full 64-bit product is assembled without a single
-// trapping operation.
+// THE UNSIGNED VIEW. `as` between `Int` and `U64` keeps the bit pattern in
+// every engine, and on `U64` `>>` is logical. So a logical shift is a cast,
+// a shift, and a cast back — no instructions at all for the casts — and the
+// product of two 32-bit halves, which needs all 64 bits, is one `U64`
+// multiply that cannot overflow. Only addition is left: `U64`'s `+` traps on
+// overflow just as `Int`'s does, so `add64` is built from one addition that
+// provably stays in range.
 
 module argon2::word;
 
@@ -70,28 +71,40 @@ pub fn from_halves(take hi: Int, take lo: Int) -> Int {
     ((hi & mask32()) << 32) | (lo & mask32())
 }
 
+/// The word with only the top bit set, `0x8000000000000000` — `Int`'s
+/// minimum.
+///
+/// # Example
+/// ```tuo
+/// let m = argon2::word::top_bit(); // -9223372036854775808
+/// ```
+pub fn top_bit() -> Int {
+    0 - 9223372036854775807 - 1
+}
+
 /// Addition modulo 2^64.
 ///
-/// Done through 32-bit halves because `+` traps on signed overflow, and two
-/// words with their high bits set — which a hash state produces constantly —
-/// would abort the process. The halves keep every intermediate positive.
+/// `+` traps on signed overflow, and two words with their high bits set —
+/// which a hash state produces constantly — would abort the process. So the
+/// top bits are taken out of the sum: `a` with its top bit cleared is at
+/// least 0, `b` with its top bit set is below 0, and the sum of one of each
+/// cannot overflow. That sum is `low63(a) + low63(b) - 2^63`; flipping its
+/// top bit once more for each of `a`'s and `b`'s top bits and once to undo
+/// the `- 2^63` gives the wrapped sum, since adding 2^63 modulo 2^64 is a
+/// flip of the top bit.
 ///
 /// # Example
 /// ```tuo
 /// let s = argon2::word::add64(argon2::word::from_halves(0xFFFFFFFF, 0xFFFFFFFF), 1); // 0
 /// ```
 pub fn add64(take a: Int, take b: Int) -> Int {
-    let lo = (a & mask32()) + (b & mask32());
-    let hi = ((a >> 32) & mask32()) + ((b >> 32) & mask32()) + ((lo >> 32) & mask32());
-    ((hi & mask32()) << 32) | (lo & mask32())
+    ((a & 0x7FFFFFFFFFFFFFFF) + (b | top_bit())) ^ (~(a ^ b) & top_bit())
 }
 
 /// Logical right shift by `n`, without sign extension.
 ///
-/// `>>` is arithmetic on a signed type, so shifting a word whose high bit is
-/// set would smear ones down from the top. One single-bit shift followed by
-/// a mask clears whatever the sign extension brought in; the remaining
-/// `n - 1` bits are then shifted from a value that is already positive.
+/// `>>` is arithmetic on `Int`, so shifting a word whose high bit is set
+/// would smear ones down from the top; on `U64` it is logical.
 ///
 /// # Example
 /// ```tuo
@@ -104,7 +117,7 @@ pub fn shr64(take value: Int, take n: Int) -> Int {
     if n >= 64 {
         return 0;
     }
-    ((value >> 1) & 0x7FFFFFFFFFFFFFFF) >> (n - 1)
+    ((value as U64) >> (n as U64)) as Int
 }
 
 /// Rotate right by `n` within 64 bits.
@@ -124,26 +137,15 @@ pub fn rotr64(take value: Int, take n: Int) -> Int {
 }
 
 /// The 64-bit product of the low 32 bits of `a` and the low 32 bits of `b`
-/// — `trunc(a) * trunc(b)` in RFC 9106 §3.6 — computed without a trapping
-/// multiply.
-///
-/// Each of the four 16-by-16 partial products is below 2^32; the cross term
-/// is below 2^33 and is shifted by 16 rather than multiplied; the high term
-/// is shifted straight into the top half. `add64` assembles them.
+/// — `trunc(a) * trunc(b)` in RFC 9106 §3.6. Both factors are below 2^32,
+/// so the product is below 2^64 and the `U64` multiply cannot trap.
 ///
 /// # Example
 /// ```tuo
 /// let p = argon2::word::mul_lo32(0xFFFFFFFF, 0xFFFFFFFF); // 0xFFFFFFFE00000001
 /// ```
 pub fn mul_lo32(take a: Int, take b: Int) -> Int {
-    let x = a & mask32();
-    let y = b & mask32();
-    let xh = x >> 16;
-    let xl = x & 65535;
-    let yh = y >> 16;
-    let yl = y & 65535;
-    let cross = xh * yl + xl * yh;
-    add64(add64((xh * yh) << 32, cross << 16), xl * yl)
+    (((a & mask32()) as U64) * ((b & mask32()) as U64)) as Int
 }
 
 /// Argon2's modified addition, `a + b + 2 * trunc(a) * trunc(b)` mod 2^64
@@ -153,12 +155,21 @@ pub fn mul_lo32(take a: Int, take b: Int) -> Int {
 /// extra multiplication deepens the circuit an ASIC would need without
 /// slowing a CPU, and it is why `GB` cannot simply reuse BLAKE2b's `G`.
 ///
+/// It is also the innermost operation of the whole hash — 4,096 of them per
+/// block — so the three terms are summed in one go, by 32-bit halves, rather
+/// than through two `add64`s: each half of the sum is below 2^35, far from
+/// overflow, and the low half's carry goes into the high one. The `<< 32`
+/// drops what wraps past 2^64.
+///
 /// # Example
 /// ```tuo
 /// let m = argon2::word::mix_add(3, 4); // 3 + 4 + 2 * 12 = 31
 /// ```
 pub fn mix_add(take a: Int, take b: Int) -> Int {
-    add64(add64(a, b), mul_lo32(a, b) << 1)
+    let m = mul_lo32(a, b);
+    let lo = (a & mask32()) + (b & mask32()) + ((m & mask32()) << 1);
+    let hi = shr64(a, 32) + shr64(b, 32) + (shr64(m, 32) << 1) + (lo >> 32);
+    (hi << 32) | (lo & mask32())
 }
 
 // ----------------------------------------------------------------------------
@@ -263,10 +274,6 @@ pub fn hex(take value: Int) -> String {
 // Spec helpers.
 // ----------------------------------------------------------------------------
 
-fn top_bit() -> Int {
-    from_halves(0x80000000, 0)
-}
-
 fn all_ones() -> Int {
     from_halves(0xFFFFFFFF, 0xFFFFFFFF)
 }
@@ -292,6 +299,10 @@ spec mask32 {
     then hi32(all_ones()) == 4294967295;
 }
 
+spec top_bit {
+    then top_bit() == from_halves(0x80000000, 0);
+}
+
 spec from_halves {
     then from_halves(1, 2) == 4294967298;
     then from_halves(0x80000000, 0) < 0;
@@ -305,6 +316,13 @@ spec add64 {
     then add64(all_ones(), 1) == 0;
     then add64(all_ones(), all_ones()) == 0 - 2;
     then add64(top_bit(), top_bit()) == 0;
+    // Each pairing of signs: both positive past 2^63, mixed, both negative.
+    then add64(0x7FFFFFFFFFFFFFFF, 1) == top_bit();
+    then add64(0x4000000000000000, 0x4000000000000000) == top_bit();
+    then add64(0 - 1, 1) == 0;
+    then add64(5, 0 - 7) == 0 - 2;
+    then add64(0 - 5, 0 - 7) == 0 - 12;
+    then add64(top_bit(), 0 - 1) == 0x7FFFFFFFFFFFFFFF;
     then std::string::as_str(hex(add64(from_halves(0xFFFFFFFF, 0), from_halves(1, 0xFFFFFFFF)))) == "00000000ffffffff";
 }
 

@@ -61,8 +61,9 @@ ok    shallowflaws hash_password("testpassword") verifies at m=65536, t=3, p=4
 
 That hash was produced by `app/api/auth_utils.py` on 2026-09-14, salt and
 all, and `argon2::password::verify` accepts it — and rejects a
-one-character variation — at the production memory cost, in about three
-seconds of native code per verify.
+one-character variation — at the production memory cost, in about a second
+per verify as `run-tests.sh` builds it, and 0.13 s with `tuo --release`
+(see [Speed](#speed)).
 
 ### Status
 
@@ -81,12 +82,16 @@ seconds of native code per verify.
 
 Argon2 and BLAKE2b are defined over unsigned 64-bit words with wrapping
 addition. tuonelang's `Int` is a signed i64 whose `+` and `*` **trap** on
-overflow (ADR-0026), and whose `>>` is arithmetic. Every word operation the
-two RFCs use is therefore spelled out in `argon2::word`: addition through
-32-bit halves, a logical shift that masks after the first bit, and — the one
-Argon2 adds to BLAKE2b — a 32×32→64 multiply assembled from four 16-bit
-partial products so that no intermediate ever needs the sign bit. A word
-with its top bit set is simply a negative `Int` holding the right pattern.
+overflow (ADR-0026), and whose `>>` is arithmetic. A word with its top bit
+set is simply a negative `Int` holding the right pattern, and `as U64` keeps
+that pattern in every engine. So a logical shift is a cast to `U64` and
+back, and the 32×32→64 multiply Argon2 adds to BLAKE2b is one `U64`
+multiply, which cannot overflow. Addition is the hard case, because `U64`'s
+`+` traps too. `argon2::word::add64` clears the top bit of one operand and
+sets it on the other: a non-negative number plus a negative one cannot
+overflow. It then puts the top bit right with two xors. Argon2's own
+`a + b + 2·lo(a)·lo(b)` sums its three terms by 32-bit halves, where nothing
+comes near 2^63.
 
 ### What the specs pin that a comment cannot
 
@@ -129,6 +134,75 @@ empty password all fit, and `examples/argon2.tuo` asserts the rest natively:
 the three RFC tags, six interim block values, two multi-lane vectors, and
 the backend's hash. ADR-0020 draws the same line for PBKDF2's iteration
 count. `run-tests.sh` runs the oracle by default; it needs no network.
+
+### Speed
+
+`examples/argon2_bench.tuo` and `examples/argon2_bench.py` run the same
+workloads on the same inputs. Each prints a check of its result: the
+digest or tag in hex, the PHC string, or the verdict. Every check agrees.
+The `hash_password` line rehashes under the backend's own salt and
+reproduces its stored string. These are best-of-five times in
+microseconds, with the port and Python interleaved. The port was compiled
+with `tuo --release` from tuonelang `1ccbfd2`. The C is libargon2 as
+argon2-cffi-bindings 26.1.0 builds it, and hashlib for BLAKE2b, on CPython
+3.14.7, arm64.
+
+libargon2 runs one thread per lane, so at `p=4` argon2-cffi and passlib use
+four cores. The port uses one. The "C, one thread" column is libargon2
+restricted to one thread through `argon2.low_level.core`, the like-for-like
+number. "First port" is the code as first proven, before the speed work.
+
+| Workload | First port | Port | C, one thread | C, as the backend calls it |
+|---|---|---|---|---|
+| BLAKE2b-512, 64 bytes | 0.87 | 0.60 | 0.27 (hashlib) | |
+| BLAKE2b-512, 1 KiB | 5.53 | 3.34 | 0.90 (hashlib) | |
+| Argon2id, 8 KiB, t=1, p=1 | 94 | 55 | 23 | 23 |
+| Argon2id, RFC 9106 §5.3 (32 KiB, t=3, p=4) | 532 | **250** | 108 | 357 |
+| Argon2id, 1 MiB, t=3, p=4 | 8,805 | 1,871 | 1,162 | 672 |
+| `hash_password`, 64 MiB, t=3, p=4 | 575,185 | 131,617 | 91,429 | 26,387 (passlib) |
+| `verify_password`, 64 MiB, t=3, p=4 | 574,419 | 130,959 | | 25,334 (passlib) |
+
+The speed work made the backend's hash 4.4 times faster. Every check is
+unchanged. What it took:
+- **No allocation in the fill.** G had allocated about twenty small arrays
+  per block: copies of its two inputs, `R`, `Z`, and a 16-word array for
+  each of the sixteen applications of P. On this macOS, `free` reads the
+  clock, so allocation was 40% of the time. Now P keeps its sixteen
+  words in locals, the row pass reads `X ^ Y` straight out of the memory,
+  and the column pass writes its result straight back. One block of
+  scratch is allocated per segment.
+- **Cheaper words.** See [The 64-bit problem](#the-64-bit-problem). A shift
+  or a multiply is now one instruction, and `mix_add` about twelve.
+- **No overflow checks on indices.** Each row's and column's base index is
+  masked to 46 bits. LLVM can then see that adding a constant offset
+  never overflows, and drops the check.
+- **BLAKE2b without its table.** `compress` built SIGMA, 160 pushes, on
+  every call. The rounds now pass its rows as literals.
+
+The compiler did part of it. Measured interleaved against a mid-September
+`tuo`, tuonelang `41dc662` (pointer provenance kept in LLVM lowering) made
+every workload here 23 to 41% faster. `ab14b19` (the program optimized as a
+whole) took 3 to 5% off BLAKE2b, but made the 1 MiB and 64 MiB fills about
+3% slower. That is why the last three port numbers are higher than those
+measured at `8b36aea`.
+
+At the backend's cost the port is 1.4 times slower than libargon2 on one
+core. Most of the gap is addition. C adds two words in one instruction;
+here a wrapping add is six instructions and `mix_add` twelve, against
+C's four. The rest is bounds checks on array accesses, about one
+instruction in six. Both are language rules, not port choices. The
+constitution (§24) already promises named wrapping operations
+(`wrapping_add`), but their spelling is an open question and nothing
+implements them yet.
+
+Against the backend as it runs, a login costs 132 ms of one core instead
+of 26 ms on four, five times the wall-clock time. The core-time is
+closer, 132 ms against at most 106 ms, and under concurrent logins the four
+cores are shared anyway. The port fills its lanes in turn because
+`std::sync::par_map` passes each worker an `Int` and nothing else, so
+workers cannot share the memory (see below). Below a few hundred KiB the
+port is faster than the backend's call: at 32 KiB, starting four threads
+costs libargon2 more than the hash.
 
 ### What is deliberately not here
 
@@ -429,9 +503,10 @@ length one counts as the last. Lengths from 1 to 1031, and every axis of
 `sqrt` is the binary64 operation rounded to binary32. That is exact
 because 53 ≥ 2·24 + 2. The runtime has no bit-cast, so `numpy::ieee`
 takes a float apart arithmetically to read and write the patterns the
-fixture holds. `std::math::sqrt` iterates Newton's method to a tolerance
-and returns 0 for negative input, so `sqrt` is computed here from the
-significand, digit by digit, and rounded once. `int64` to float32 is
+fixture holds. `sqrt` is `std::float::sqrt`, the hardware's correctly
+rounded root (ADR-0029), held to a digit-by-digit reference;
+`std::math::sqrt` returns 0 for negative input, where numpy returns NaN.
+`int64` to float32 is
 also rounded once, never through float64: `2**62 + 2**38 + 1` tells the
 difference.
 
@@ -478,39 +553,48 @@ the indices differently from a stable `argsort`.
 
 `examples/numpy_bench.tuo` and `examples/numpy_bench.py` run the same
 workloads on the same inputs. Each prints a checksum of its result, and
-the checksums agree. These are best-of-three times in microseconds, with
+the checksums agree. These are best-of-five times in microseconds, with
 the port and numpy run interleaved on the same loaded machine. The port
-was compiled with `tuo --release` from tuonelang `ed6e090`; torch is
+was compiled with `tuo --release` from tuonelang `1ccbfd2`; torch is
 2.14, on one thread.
 
 | Workload | Port | numpy | torch, `matching.py` |
 |---|---|---|---|
-| sum, 1M float32 | 423 | 111 | |
-| add, 1M + 1M float32 | 1,488 | 97 | |
-| sqrt, 1M float32 | 13,944 | 127 | |
-| multiply, 1000×1000 by a row, float64 | 1,580 | 297 | |
-| sum along axis 0, 1000×1000 float32 | 527 | 66 | |
-| stable argsort, 100k float64 | 9,945 | 6,352 | |
-| matching, 6 applicants × 12 questions | **9** | 15 | 57 |
-| matching, 1,000 × 50 | 5,274 | 1,241 | 6,373 |
-| matching, 10,000 × 50 | 54,821 | 13,322 | 66,503 |
+| sum, 1M float32 | 352 | 97 | |
+| add, 1M + 1M float32 | 881 | 89 | |
+| sqrt, 1M float32 | 639 | 113 | |
+| multiply, 1000×1000 by a row, float64 | 1,102 | 218 | |
+| sum along axis 0, 1000×1000 float32 | 482 | 59 | |
+| stable argsort, 100k float64 | 8,626 | 5,533 | |
+| matching, 6 applicants × 12 questions | **7** | 14 | 51 |
+| matching, 1,000 × 50 | 3,399 | 1,109 | 5,786 |
+| matching, 10,000 × 50 | 36,683 | 11,795 | 63,458 |
 
 On the backend's real workload the port is faster than the torch code it
 would replace at every size. At the size a job posting usually has it is
 faster than numpy too, because numpy's per-call overhead dominates there.
-On large arrays numpy's SIMD loops win by 4 to 15 times, and by about 100
-on `sqrt`:
-- **`sqrt`.** tuonelang has no square-root instruction, and the
-  catalog's `std::math::sqrt` is not exact. Each root is therefore a
-  Newton estimate plus an exact integer correction: about 14 ns, where
-  `fsqrt` takes under 1. `examples/numpy_sqrt.tuo` checks it against the
-  digit-by-digit reference (`sqrt_digits`, five times slower) on 43
-  million roots: every float32, every float32 subnormal, and 18 million
-  doubles, some built next to a rounding midpoint.
+On large arrays numpy's SIMD loops win by 3 to 10 times:
+- **`sqrt`.** Each root is `std::float::sqrt`, the hardware's correctly
+  rounded instruction (tuonelang `db2009b`, ADR-0029). It replaced a
+  Newton estimate with an exact integer correction, and took this row
+  from 12,089 µs to 1,148 and the 10,000-applicant match from 47,104 to
+  40,717, timed interleaved on the same compiler. No guard runs
+  before it: IEEE fixes zeros and infinities, and which NaN a negative
+  gives is not observable here, while a sign test mispredicted on every
+  other element of a mixed-sign array and cost five times the root.
+  `examples/numpy_sqrt.tuo` checks it against the digit-by-digit
+  reference (`sqrt_digits`) on 43 million roots: every float32, every
+  float32 subnormal, and 18 million doubles, some built next to a
+  rounding midpoint.
 - **Elementwise loops.** These walk the output a row at a time: the
   broadcasting odometer moves once per row, and operands in the
-  operation's own dtype are read without conversion. float32 is still
-  stored as 8-byte floats.
+  operation's own dtype are read without conversion. Each operation has
+  its own inner loop, chosen once per row. Chosen per element, the
+  choice cost as much as the arithmetic: LLVM neither unswitched the
+  loop nor inlined a helper called with a literal operation. Choosing it
+  outside took `add` from 1,254 µs to 881, `sqrt` from 1,062 to 639, and
+  `multiply` from 1,499 to 1,102, timed interleaved on the same
+  compiler. float32 is still stored as 8-byte floats.
 - **Sums.** Sums along an outer axis run in memory order, which adds to
   each output in the same order as walking its column.
 - **`argsort`.** Its two index buffers are reused from row to row, runs
@@ -519,9 +603,14 @@ on `sqrt`:
 
 The rest belongs to the compiler. tuonelang `41dc662` (real GEPs in LLVM
 lowering) took a `push(get + get)` loop from 3,450 to 739 µs per million
-elements, faster than a C `realloc` loop. What remains is a
-correctly rounded `sqrt` intrinsic, float bit casts, the cost of a struct
-advanced through a `mut` parameter in a hot loop, and `Array[F32]`.
+elements, faster than a C `realloc` loop. On this benchmark, measured interleaved
+against a mid-September `tuo`, `981e71f` (no stack growth in
+release-build loops) took `add` and `multiply` from about 3,800 µs to
+1,550. `41dc662` took the axis-0 sum from 655 to 518. The move off LLVM 19
+(`0cf8032`) took the Newton `sqrt` the port used then from 15,519 to
+13,356. `ab14b19` (the program optimized as a whole) took a further 4 to
+9% off `add`, that `sqrt`, `argsort`, and matching. What remains is float bit casts, the cost of a
+struct advanced through a `mut` parameter in a hot loop, and `Array[F32]`.
 
 ### A finding in the backend
 
@@ -562,8 +651,8 @@ Three things in the toolchain shaped the code:
   from the negative side.
 - `given` and `take` are keywords, so `take` is `take_` here, as `where`
   is `where_`.
-- `std::math` is not usable for numpy's semantics (Newton `sqrt`,
-  half-away `round`, `floor` through `Int`), so `numpy::ieee` replaces
+- `std::math` is not usable for numpy's semantics (`sqrt` of a negative
+  is 0, half-away `round`, `floor` through `Int`), so `numpy::ieee` replaces
   what it needs.
 
 ---
@@ -1623,6 +1712,34 @@ than asserted:
 | `TC` is its own outcome | A truncated response is a *partial* one. Treating it as complete is how a resolver silently drops records — so it is reported, not ignored. |
 | `NXDOMAIN` is distinct from failure | It is a definitive answer. Retrying it asks a question already settled. |
 
+### Speed
+
+`examples/dns_bench.tuo` and `examples/dns_bench.py` run the same workloads
+on the same bytes. The reply is `www.apple.com A` as 1.1.1.1 answered it on
+2026-10-03: three CNAMEs, then the A, with every name compressed. Each line
+prints a check of its result: the query's hex, the outcome and address, or
+the decoded name. Every check agrees. The Python side times dnspython 2.8.0,
+which the backend carried until October 2026, and also a stdlib `struct`
+codec that walks the message exactly as the port does. The second column
+shows what Python itself costs, and the third what the library adds.
+These are best-of-three times in nanoseconds per operation, with the port
+and Python interleaved. The port was compiled with `tuo --release` from
+tuonelang `5eec11b` (tuonelang#482, LLVM 23). Python is CPython 3.15.3, on arm64.
+
+| Workload | Port | Python, stdlib codec | dnspython |
+|---|---|---|---|
+| build query `www.example.com A` | **156** | 568 | 16,354 |
+| classify + first A, `www.apple.com` reply | **230** | 1,420 | 101,576 |
+| decode a name, two pointer hops | **29** | 887 | 5,095 |
+| live: lookup `example.com` via 1.1.1.1 | 7.5 ms | 7.6 ms | 7.9 ms |
+
+The codec is 4 to 30 times faster than the same walk in Python, and 100 to
+440 times faster than dnspython, which builds a full `Message` of `RRset`s
+to read one address. None of that matters to a live lookup. The network
+round trip is about 7.5 ms on every side. For reference, `getaddrinfo`
+answers in about 150 µs from the system resolver's cache, a cache the port
+does not have (see below).
+
 ### What is deliberately not here
 
 `AAAA` and `CNAME` are parsed as types but not yet resolved to addresses;
@@ -1641,6 +1758,8 @@ src/dns/message.tuo      the 12-byte header and the packed flags word
 src/dns/record.tuo       the answer walk and A-record extraction
 src/dns/resolver.tuo     the effect boundary: sockets in, judgement pure
 examples/resolve.tuo     the live oracle (needs UDP to port 53)
+examples/dns_bench.tuo   the codec and a live lookup timed natively (--release)
+examples/dns_bench.py    the same workloads with a stdlib codec and dnspython
 
 src/argon2/word.tuo      64-bit words on a trapping Int; little-endian bytes
 src/argon2/blake2b.tuo   BLAKE2b (RFC 7693), unkeyed, any digest length
@@ -1651,6 +1770,8 @@ src/argon2/hash.tuo      the Argon2 operation (§3.2) and its parameters
 src/argon2/phc.tuo       the $argon2id$… string: encode, decode, verify
 src/argon2/password.tuo  shallowflaws's hash_password / verify_password
 examples/argon2.tuo      the native oracle (no network)
+examples/argon2_bench.tuo the port timed natively (--release)
+examples/argon2_bench.py  the same workloads with hashlib, argon2-cffi, and auth_utils.py
 
 src/redis/resp.tuo       RESP2: encode a command, parse a reply, say what is missing
 src/redis/command.tuo    the commands Celery and slowapi send, as bytes

@@ -95,33 +95,47 @@ pub fn to_bytes(in block: Array[Int]) -> Array[Int] {
     out
 }
 
-/// Argon2's GB (RFC 9106 §3.6, Figure 19), applied in place to the words of
-/// `v` at indices `a`, `b`, `c`, `d`.
+/// The four words one GB call returns, in the order it took them.
+pub struct Quad {
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Int,
+}
+
+/// Argon2's GB (RFC 9106 §3.6, Figure 19) on four words.
 ///
 /// BLAKE2b's G with the message words removed and each addition replaced by
 /// `mix_add`, which folds in the low-half multiplication.
 ///
 /// # Example
 /// ```tuo
+/// let q = argon2::block::mix(1, 2, 3, 4);
+/// ```
+pub fn mix(take a: Int, take b: Int, take c: Int, take d: Int) -> Quad {
+    let a1 = argon2::word::mix_add(a, b);
+    let d1 = argon2::word::rotr64(d ^ a1, 32);
+    let c1 = argon2::word::mix_add(c, d1);
+    let b1 = argon2::word::rotr64(b ^ c1, 24);
+    let a2 = argon2::word::mix_add(a1, b1);
+    let d2 = argon2::word::rotr64(d1 ^ a2, 16);
+    let c2 = argon2::word::mix_add(c1, d2);
+    let b2 = argon2::word::rotr64(b1 ^ c2, 63);
+    Quad { a: a2, b: b2, c: c2, d: d2 }
+}
+
+/// GB applied in place to the words of `v` at indices `a`, `b`, `c`, `d`.
+///
+/// # Example
+/// ```tuo
 /// argon2::block::gb(v, 0, 4, 8, 12);
 /// ```
 pub fn gb(mut v: Array[Int], take a: Int, take b: Int, take c: Int, take d: Int) {
-    var va = std::array::get(v, a);
-    var vb = std::array::get(v, b);
-    var vc = std::array::get(v, c);
-    var vd = std::array::get(v, d);
-    va = argon2::word::mix_add(va, vb);
-    vd = argon2::word::rotr64(vd ^ va, 32);
-    vc = argon2::word::mix_add(vc, vd);
-    vb = argon2::word::rotr64(vb ^ vc, 24);
-    va = argon2::word::mix_add(va, vb);
-    vd = argon2::word::rotr64(vd ^ va, 16);
-    vc = argon2::word::mix_add(vc, vd);
-    vb = argon2::word::rotr64(vb ^ vc, 63);
-    std::array::set(v, a, va);
-    std::array::set(v, b, vb);
-    std::array::set(v, c, vc);
-    std::array::set(v, d, vd);
+    let q = mix(std::array::get(v, a), std::array::get(v, b), std::array::get(v, c), std::array::get(v, d));
+    std::array::set(v, a, q.a);
+    std::array::set(v, b, q.b);
+    std::array::set(v, c, q.c);
+    std::array::set(v, d, q.d);
 }
 
 /// The word index of `v_j` (`j` in `0 ..= 15`) for a permutation whose eight
@@ -143,7 +157,10 @@ pub fn slot(take base: Int, take stride: Int, take j: Int) -> Int {
 /// `z` that `slot(base, stride, j)` selects.
 ///
 /// The eight GB calls are BLAKE2b's: four down the columns of the 4x4 word
-/// matrix, then four along its diagonals.
+/// matrix (`c0` to `c3`), then four along its diagonals (`d0` to `d3`), each
+/// diagonal taking one word from each column's result. The sixteen words
+/// stay in locals from load to store: P runs sixteen times per block, and
+/// an array to hold them would be an allocation each time.
 ///
 /// # Example
 /// ```tuo
@@ -151,24 +168,55 @@ pub fn slot(take base: Int, take stride: Int, take j: Int) -> Int {
 /// argon2::block::permute(z, 2, 16); // column 1
 /// ```
 pub fn permute(mut z: Array[Int], take base: Int, take stride: Int) {
-    var v = std::array::empty();
-    var j = 0;
-    while j < 16 {
-        std::array::push(v, std::array::get(z, slot(base, stride, j)));
-        j = j + 1;
+    let r1 = base + stride;
+    let r2 = r1 + stride;
+    let r3 = r2 + stride;
+    let r4 = r3 + stride;
+    let r5 = r4 + stride;
+    let r6 = r5 + stride;
+    let r7 = r6 + stride;
+    let c0 = mix(std::array::get(z, base), std::array::get(z, r2), std::array::get(z, r4), std::array::get(z, r6));
+    let c1 = mix(std::array::get(z, base + 1), std::array::get(z, r2 + 1), std::array::get(z, r4 + 1), std::array::get(z, r6 + 1));
+    let c2 = mix(std::array::get(z, r1), std::array::get(z, r3), std::array::get(z, r5), std::array::get(z, r7));
+    let c3 = mix(std::array::get(z, r1 + 1), std::array::get(z, r3 + 1), std::array::get(z, r5 + 1), std::array::get(z, r7 + 1));
+    let d0 = mix(c0.a, c1.b, c2.c, c3.d);
+    let d1 = mix(c1.a, c2.b, c3.c, c0.d);
+    let d2 = mix(c2.a, c3.b, c0.c, c1.d);
+    let d3 = mix(c3.a, c0.b, c1.c, c2.d);
+    std::array::set(z, base, d0.a);
+    std::array::set(z, base + 1, d1.a);
+    std::array::set(z, r1, d2.a);
+    std::array::set(z, r1 + 1, d3.a);
+    std::array::set(z, r2, d3.b);
+    std::array::set(z, r2 + 1, d0.b);
+    std::array::set(z, r3, d1.b);
+    std::array::set(z, r3 + 1, d2.b);
+    std::array::set(z, r4, d2.c);
+    std::array::set(z, r4 + 1, d3.c);
+    std::array::set(z, r5, d0.c);
+    std::array::set(z, r5 + 1, d1.c);
+    std::array::set(z, r6, d1.d);
+    std::array::set(z, r6 + 1, d2.d);
+    std::array::set(z, r7, d3.d);
+    std::array::set(z, r7 + 1, d0.d);
+}
+
+/// P over every row of `z`, then over every column — the middle of G.
+///
+/// # Example
+/// ```tuo
+/// argon2::block::permute_all(z);
+/// ```
+pub fn permute_all(mut z: Array[Int]) {
+    var row = 0;
+    while row < 8 {
+        permute(z, 16 * row, 2);
+        row = row + 1;
     }
-    gb(v, 0, 4, 8, 12);
-    gb(v, 1, 5, 9, 13);
-    gb(v, 2, 6, 10, 14);
-    gb(v, 3, 7, 11, 15);
-    gb(v, 0, 5, 10, 15);
-    gb(v, 1, 6, 11, 12);
-    gb(v, 2, 7, 8, 13);
-    gb(v, 3, 4, 9, 14);
-    j = 0;
-    while j < 16 {
-        std::array::set(z, slot(base, stride, j), std::array::get(v, j));
-        j = j + 1;
+    var col = 0;
+    while col < 8 {
+        permute(z, 2 * col, 16);
+        col = col + 1;
     }
 }
 
@@ -178,6 +226,9 @@ pub fn permute(mut z: Array[Int], take base: Int, take stride: Int) {
 /// The final xor is what makes G non-invertible from its output alone, and
 /// it is also why `G(X, X)` is the zero block for every X: `R` is zero, P
 /// fixes zero, and zero xor zero is zero. The specs pin that identity.
+///
+/// This allocates its result; filling the memory goes through `fill`, which
+/// does not.
 ///
 /// # Example
 /// ```tuo
@@ -193,16 +244,7 @@ pub fn compress(in x: Array[Int], in y: Array[Int]) -> Array[Int] {
         std::array::push(z, w);
         i = i + 1;
     }
-    var row = 0;
-    while row < 8 {
-        permute(z, 16 * row, 2);
-        row = row + 1;
-    }
-    var col = 0;
-    while col < 8 {
-        permute(z, 2 * col, 16);
-        col = col + 1;
-    }
+    permute_all(z);
     i = 0;
     while i < words() {
         std::array::set(z, i, std::array::get(z, i) ^ std::array::get(r, i));
@@ -263,19 +305,150 @@ pub fn merge(mut memory: Array[Int], take index: Int, in block: Array[Int]) {
     }
 }
 
+/// A mask of 46 bits, applied to a block's base index before the small
+/// constant offsets of its words are added: no real index comes near it, and
+/// with it LLVM can see that those additions never overflow, so it drops
+/// the overflow check `+` otherwise makes on every one of them.
+fn index_mask() -> Int {
+    0x3FFFFFFFFFFF
+}
+
+/// P over row `base` of `R = B[prev] ^ B[reference]`, with `R` read straight
+/// out of `memory` (the source blocks at word offsets `pb` and `rb`) and the
+/// result written to the same row of `z`.
+fn row_into(mut z: Array[Int], in memory: Array[Int], take pb: Int, take rb: Int, take base: Int) {
+    let zb = base & 127;
+    let p0 = (pb + base) & index_mask();
+    let r0 = (rb + base) & index_mask();
+    let w0 = std::array::get(memory, p0) ^ std::array::get(memory, r0);
+    let w1 = std::array::get(memory, p0 + 1) ^ std::array::get(memory, r0 + 1);
+    let w2 = std::array::get(memory, p0 + 2) ^ std::array::get(memory, r0 + 2);
+    let w3 = std::array::get(memory, p0 + 3) ^ std::array::get(memory, r0 + 3);
+    let w4 = std::array::get(memory, p0 + 4) ^ std::array::get(memory, r0 + 4);
+    let w5 = std::array::get(memory, p0 + 5) ^ std::array::get(memory, r0 + 5);
+    let w6 = std::array::get(memory, p0 + 6) ^ std::array::get(memory, r0 + 6);
+    let w7 = std::array::get(memory, p0 + 7) ^ std::array::get(memory, r0 + 7);
+    let w8 = std::array::get(memory, p0 + 8) ^ std::array::get(memory, r0 + 8);
+    let w9 = std::array::get(memory, p0 + 9) ^ std::array::get(memory, r0 + 9);
+    let w10 = std::array::get(memory, p0 + 10) ^ std::array::get(memory, r0 + 10);
+    let w11 = std::array::get(memory, p0 + 11) ^ std::array::get(memory, r0 + 11);
+    let w12 = std::array::get(memory, p0 + 12) ^ std::array::get(memory, r0 + 12);
+    let w13 = std::array::get(memory, p0 + 13) ^ std::array::get(memory, r0 + 13);
+    let w14 = std::array::get(memory, p0 + 14) ^ std::array::get(memory, r0 + 14);
+    let w15 = std::array::get(memory, p0 + 15) ^ std::array::get(memory, r0 + 15);
+    let c0 = mix(w0, w4, w8, w12);
+    let c1 = mix(w1, w5, w9, w13);
+    let c2 = mix(w2, w6, w10, w14);
+    let c3 = mix(w3, w7, w11, w15);
+    let d0 = mix(c0.a, c1.b, c2.c, c3.d);
+    let d1 = mix(c1.a, c2.b, c3.c, c0.d);
+    let d2 = mix(c2.a, c3.b, c0.c, c1.d);
+    let d3 = mix(c3.a, c0.b, c1.c, c2.d);
+    std::array::set(z, zb, d0.a);
+    std::array::set(z, zb + 1, d1.a);
+    std::array::set(z, zb + 2, d2.a);
+    std::array::set(z, zb + 3, d3.a);
+    std::array::set(z, zb + 4, d3.b);
+    std::array::set(z, zb + 5, d0.b);
+    std::array::set(z, zb + 6, d1.b);
+    std::array::set(z, zb + 7, d2.b);
+    std::array::set(z, zb + 8, d2.c);
+    std::array::set(z, zb + 9, d3.c);
+    std::array::set(z, zb + 10, d0.c);
+    std::array::set(z, zb + 11, d1.c);
+    std::array::set(z, zb + 12, d1.d);
+    std::array::set(z, zb + 13, d2.d);
+    std::array::set(z, zb + 14, d3.d);
+    std::array::set(z, zb + 15, d0.d);
+}
+
+/// P over column `base` of `z`, finished into the block at word offset `db`:
+/// each output word is xored with `R` (read again from the source blocks at
+/// `pb` and `rb`, still in cache) and with the word already there when
+/// `keep` is all ones, or stored over it when `keep` is zero.
+fn column_into(mut memory: Array[Int], in z: Array[Int], take db: Int, take pb: Int, take rb: Int, take base: Int, take keep: Int) {
+    let zb = base & 127;
+    let q0 = (db + base) & index_mask();
+    let p0 = (pb + base) & index_mask();
+    let r0 = (rb + base) & index_mask();
+    let w0 = std::array::get(z, zb);
+    let w1 = std::array::get(z, zb + 1);
+    let w2 = std::array::get(z, zb + 16);
+    let w3 = std::array::get(z, zb + 17);
+    let w4 = std::array::get(z, zb + 32);
+    let w5 = std::array::get(z, zb + 33);
+    let w6 = std::array::get(z, zb + 48);
+    let w7 = std::array::get(z, zb + 49);
+    let w8 = std::array::get(z, zb + 64);
+    let w9 = std::array::get(z, zb + 65);
+    let w10 = std::array::get(z, zb + 80);
+    let w11 = std::array::get(z, zb + 81);
+    let w12 = std::array::get(z, zb + 96);
+    let w13 = std::array::get(z, zb + 97);
+    let w14 = std::array::get(z, zb + 112);
+    let w15 = std::array::get(z, zb + 113);
+    let c0 = mix(w0, w4, w8, w12);
+    let c1 = mix(w1, w5, w9, w13);
+    let c2 = mix(w2, w6, w10, w14);
+    let c3 = mix(w3, w7, w11, w15);
+    let d0 = mix(c0.a, c1.b, c2.c, c3.d);
+    let d1 = mix(c1.a, c2.b, c3.c, c0.d);
+    let d2 = mix(c2.a, c3.b, c0.c, c1.d);
+    let d3 = mix(c3.a, c0.b, c1.c, c2.d);
+    std::array::set(memory, q0, (std::array::get(memory, q0) & keep) ^ d0.a ^ std::array::get(memory, p0) ^ std::array::get(memory, r0));
+    std::array::set(memory, q0 + 1, (std::array::get(memory, q0 + 1) & keep) ^ d1.a ^ std::array::get(memory, p0 + 1) ^ std::array::get(memory, r0 + 1));
+    std::array::set(memory, q0 + 16, (std::array::get(memory, q0 + 16) & keep) ^ d2.a ^ std::array::get(memory, p0 + 16) ^ std::array::get(memory, r0 + 16));
+    std::array::set(memory, q0 + 17, (std::array::get(memory, q0 + 17) & keep) ^ d3.a ^ std::array::get(memory, p0 + 17) ^ std::array::get(memory, r0 + 17));
+    std::array::set(memory, q0 + 32, (std::array::get(memory, q0 + 32) & keep) ^ d3.b ^ std::array::get(memory, p0 + 32) ^ std::array::get(memory, r0 + 32));
+    std::array::set(memory, q0 + 33, (std::array::get(memory, q0 + 33) & keep) ^ d0.b ^ std::array::get(memory, p0 + 33) ^ std::array::get(memory, r0 + 33));
+    std::array::set(memory, q0 + 48, (std::array::get(memory, q0 + 48) & keep) ^ d1.b ^ std::array::get(memory, p0 + 48) ^ std::array::get(memory, r0 + 48));
+    std::array::set(memory, q0 + 49, (std::array::get(memory, q0 + 49) & keep) ^ d2.b ^ std::array::get(memory, p0 + 49) ^ std::array::get(memory, r0 + 49));
+    std::array::set(memory, q0 + 64, (std::array::get(memory, q0 + 64) & keep) ^ d2.c ^ std::array::get(memory, p0 + 64) ^ std::array::get(memory, r0 + 64));
+    std::array::set(memory, q0 + 65, (std::array::get(memory, q0 + 65) & keep) ^ d3.c ^ std::array::get(memory, p0 + 65) ^ std::array::get(memory, r0 + 65));
+    std::array::set(memory, q0 + 80, (std::array::get(memory, q0 + 80) & keep) ^ d0.c ^ std::array::get(memory, p0 + 80) ^ std::array::get(memory, r0 + 80));
+    std::array::set(memory, q0 + 81, (std::array::get(memory, q0 + 81) & keep) ^ d1.c ^ std::array::get(memory, p0 + 81) ^ std::array::get(memory, r0 + 81));
+    std::array::set(memory, q0 + 96, (std::array::get(memory, q0 + 96) & keep) ^ d1.d ^ std::array::get(memory, p0 + 96) ^ std::array::get(memory, r0 + 96));
+    std::array::set(memory, q0 + 97, (std::array::get(memory, q0 + 97) & keep) ^ d2.d ^ std::array::get(memory, p0 + 97) ^ std::array::get(memory, r0 + 97));
+    std::array::set(memory, q0 + 112, (std::array::get(memory, q0 + 112) & keep) ^ d3.d ^ std::array::get(memory, p0 + 112) ^ std::array::get(memory, r0 + 112));
+    std::array::set(memory, q0 + 113, (std::array::get(memory, q0 + 113) & keep) ^ d0.d ^ std::array::get(memory, p0 + 113) ^ std::array::get(memory, r0 + 113));
+}
+
 /// Compute `G(B[prev], B[reference])` into block `dst` of `memory`: stored
 /// outright on the first pass, xored into the existing block on later ones.
 ///
+/// G runs once per block of memory per pass, so this is `compress` fused
+/// with the memory around it, and without its allocations: each row of
+/// `R = B[prev] ^ B[reference]` is read out of `memory` straight into P;
+/// the rows' output goes to `z`, one block of scratch the caller allocates
+/// once (see `zero`) and passes to every call; and each column's output is
+/// xored with `R` — read again from the source blocks, which are still in
+/// cache — and written straight back. In tuonelang every array access is a
+/// checked call, so the copies this saves were a third of the time.
+///
+/// Within a column every word is read before any is written, so the result
+/// is the same even if `dst` were `prev` or `reference`.
+///
 /// # Example
 /// ```tuo
-/// argon2::block::fill(memory, offset, offset - 1, ref_offset, pass > 0);
+/// argon2::block::fill(memory, z, offset, offset - 1, ref_offset, pass > 0);
 /// ```
-pub fn fill(mut memory: Array[Int], take dst: Int, take prev: Int, take reference: Int, take with_xor: Bool) {
-    let fresh = compress(at(memory, prev), at(memory, reference));
+pub fn fill(mut memory: Array[Int], mut z: Array[Int], take dst: Int, take prev: Int, take reference: Int, take with_xor: Bool) {
+    let pb = prev * words();
+    let rb = reference * words();
+    let db = dst * words();
+    var keep = 0;
     if with_xor {
-        merge(memory, dst, fresh);
-    } else {
-        store(memory, dst, fresh);
+        keep = 0 - 1;
+    }
+    var row = 0;
+    while row < 8 {
+        row_into(z, memory, pb, rb, 16 * row);
+        row = row + 1;
+    }
+    var col = 0;
+    while col < 8 {
+        column_into(memory, z, db, pb, rb, 2 * col, keep);
+        col = col + 1;
     }
 }
 
@@ -384,7 +557,8 @@ fn memory_word_after_fill(take with_xor: Bool) -> Int {
     store(m, 1, striped());
     // Block 2 starts as the counting block so a merge has something to xor.
     store(m, 2, counting());
-    fill(m, 2, 0, 1, with_xor);
+    var z = zero();
+    fill(m, z, 2, 0, 1, with_xor);
     std::array::get(m, 2 * words() + 1)
 }
 

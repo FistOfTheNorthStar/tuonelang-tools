@@ -2,9 +2,9 @@
 //
 //     tuo run --release examples/numpy_sqrt.tuo src/numpy/ieee.tuo src/std_str.tuo
 //
-// `sqrt` scales by powers of four, so its arithmetic on `x` is its
-// arithmetic on `x`'s significand in [1, 4): every float32 there is
-// checked, which is every normal float32; so is every float32 subnormal.
+// A correctly rounded root of `x * 4^k` is the root of `x` scaled by
+// `2^k`, so the roots of [1, 4) decide every exponent: every float32 there
+// is checked, which is every normal float32; so is every float32 subnormal.
 // Doubles are sampled: uniformly over the exponent range, and built to lie
 // next to a rounding midpoint, where a root one unit off is likeliest.
 // Exit is the number of disagreements.
