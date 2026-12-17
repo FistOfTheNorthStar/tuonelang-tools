@@ -202,6 +202,7 @@ pub fn fill_segment(mut memory: Array[Int], in p: Params, take blocks: Int, take
     let independent = argon2::index::independent(p.kind, pass, slice);
     var input = argon2::index::address_input(pass, lane, slice, blocks, p.passes, p.kind);
     var addresses = argon2::block::zero();
+    var z = argon2::block::zero();
     var start = 0;
     if pass == 0 && slice == 0 {
         start = 2;
@@ -232,7 +233,7 @@ pub fn fill_segment(mut memory: Array[Int], in p: Params, take blocks: Int, take
         let j2 = argon2::word::hi32(pair);
         let ref_lane = argon2::index::reference_lane(pass, slice, lane, j2, p.lanes);
         let ref_column = argon2::index::reference_column(pass, slice, i, j1, segment_length, lane_length, ref_lane == lane);
-        argon2::block::fill(memory, offset, prev, ref_lane * lane_length + ref_column, pass > 0);
+        argon2::block::fill(memory, z, offset, prev, ref_lane * lane_length + ref_column, pass > 0);
         i = i + 1;
         offset = offset + 1;
         prev = prev + 1;

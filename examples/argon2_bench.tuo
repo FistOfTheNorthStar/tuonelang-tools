@@ -1,0 +1,161 @@
+// examples/argon2_bench — the argon2 port timed, natively.
+//
+//     tuo run --release examples/argon2_bench.tuo src/argon2/*.tuo src/std_crypto.tuo src/std_ct.tuo src/std_bits.tuo src/std_str.tuo
+//
+// The same workloads as examples/argon2_bench.py, on the same inputs: one
+// line per workload with the best of several batches in microseconds per
+// operation, and a check of the result — the digest or tag in hex, the PHC
+// string, the verdict — which the Python side prints too, so a time is only
+// compared when the two computed the same thing.
+//
+// The last two lines are the backend's own cost (64 MiB, three passes, four
+// lanes) and take a few seconds each; the port fills the four lanes in turn.
+
+module argon2_bench;
+
+/// The PHC string `app/api/auth_utils.py`'s `hash_password("testpassword")`
+/// returned on 2026-09-14 — the one `examples/argon2.tuo` verifies.
+fn backend_hash() -> Str {
+    "$argon2id$v=19$m=65536,t=3,p=4$LSVEyHlPKeX8H6MUAqAUgg$Oi3eSjP4fdW0xxgFUTTwmAy9JeDc6J2v6DnyGRazITI"
+}
+
+/// Its salt, which hashing again under must reproduce it exactly.
+fn backend_salt() -> Str {
+    "LSVEyHlPKeX8H6MUAqAUgg"
+}
+
+/// `nanos` for `batch` operations, printed per operation in microseconds to
+/// a hundredth.
+fn report(in label: Str, take nanos: Int, take batch: Int, in check: Str) {
+    let hundredths = nanos / (batch * 10);
+    var line = std::string::from_str(label);
+    std::str::push(line, "\t");
+    std::str::push_int(line, hundredths / 100);
+    std::str::push(line, ".");
+    if hundredths % 100 < 10 {
+        std::str::push(line, "0");
+    }
+    std::str::push_int(line, hundredths % 100);
+    std::str::push(line, "\t");
+    std::str::push(line, check);
+    std::str::push(line, "\n");
+    let _ = std::rt::write_string(1, line);
+}
+
+fn bench_blake2b(in label: Str, take n: Int, take batch: Int, take reps: Int) {
+    let message = argon2::blake2b::counting(n);
+    var best = 9223372036854775807;
+    var check = std::array::empty();
+    var r = 0;
+    while r < reps {
+        let t0 = std::rt::now_nanos();
+        var i = 0;
+        while i < batch {
+            check = argon2::blake2b::hash(message, 64);
+            i = i + 1;
+        }
+        let t1 = std::rt::now_nanos();
+        if t1 - t0 < best {
+            best = t1 - t0;
+        }
+        r = r + 1;
+    }
+    report(label, best, batch, std::string::as_str(std::crypto::to_hex(check)));
+}
+
+/// Argon2id over "password" and "somesalt" — the inputs of the argon2-cffi
+/// vectors in `argon2::hash` — at the given geometry.
+fn bench_raw(in label: Str, take lanes: Int, take memory_kib: Int, take passes: Int, take batch: Int, take reps: Int) {
+    let password = std::crypto::bytes_of_str("password");
+    let salt = std::crypto::bytes_of_str("somesalt");
+    let p = argon2::hash::params(lanes, memory_kib, passes, argon2::hash::kind_id(), 32);
+    var best = 9223372036854775807;
+    var check = std::array::empty();
+    var r = 0;
+    while r < reps {
+        let t0 = std::rt::now_nanos();
+        var i = 0;
+        while i < batch {
+            check = argon2::hash::hash(password, salt, std::array::empty(), std::array::empty(), p);
+            i = i + 1;
+        }
+        let t1 = std::rt::now_nanos();
+        if t1 - t0 < best {
+            best = t1 - t0;
+        }
+        r = r + 1;
+    }
+    report(label, best, batch, std::string::as_str(std::crypto::to_hex(check)));
+}
+
+/// RFC 9106 §5.3: Argon2id at 32 KiB, three passes, four lanes, with a
+/// secret and associated data.
+fn bench_rfc(in label: Str, take batch: Int, take reps: Int) {
+    var best = 9223372036854775807;
+    var check = std::string::empty();
+    var r = 0;
+    while r < reps {
+        let t0 = std::rt::now_nanos();
+        var i = 0;
+        while i < batch {
+            check = argon2::hash::rfc_tag_hex(argon2::hash::kind_id());
+            i = i + 1;
+        }
+        let t1 = std::rt::now_nanos();
+        if t1 - t0 < best {
+            best = t1 - t0;
+        }
+        r = r + 1;
+    }
+    report(label, best, batch, std::string::as_str(check));
+}
+
+/// `hash_password("testpassword")` under the backend's own salt: the check
+/// is the PHC string, which must be the stored one.
+fn bench_hash_password(in label: Str, take reps: Int) {
+    let salt = argon2::phc::unb64(backend_salt());
+    var best = 9223372036854775807;
+    var check = std::string::empty();
+    var r = 0;
+    while r < reps {
+        let t0 = std::rt::now_nanos();
+        check = argon2::password::hash("testpassword", salt);
+        let t1 = std::rt::now_nanos();
+        if t1 - t0 < best {
+            best = t1 - t0;
+        }
+        r = r + 1;
+    }
+    report(label, best, 1, std::string::as_str(check));
+}
+
+fn bench_verify_password(in label: Str, take reps: Int) {
+    var best = 9223372036854775807;
+    var ok = false;
+    var r = 0;
+    while r < reps {
+        let t0 = std::rt::now_nanos();
+        ok = argon2::password::verify("testpassword", backend_hash());
+        let t1 = std::rt::now_nanos();
+        if t1 - t0 < best {
+            best = t1 - t0;
+        }
+        r = r + 1;
+    }
+    if ok {
+        report(label, best, 1, "True");
+    } else {
+        report(label, best, 1, "False");
+    }
+}
+
+fn main() -> Int {
+    bench_blake2b("blake2b-512, 64 bytes", 64, 10000, 7);
+    bench_blake2b("blake2b-512, 1 KiB", 1024, 2000, 7);
+    bench_raw("argon2id, 8 KiB, t=1, p=1", 1, 8, 1, 200, 7);
+    bench_rfc("argon2id, RFC 9106 §5.3 (32 KiB, t=3, p=4)", 50, 7);
+    bench_raw("argon2id, 1 MiB, t=3, p=4", 4, 1024, 3, 1, 5);
+    bench_hash_password("hash_password, 64 MiB, t=3, p=4", 3);
+    bench_verify_password("verify_password, 64 MiB, t=3, p=4", 3);
+    0
+}

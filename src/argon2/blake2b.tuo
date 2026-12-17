@@ -90,8 +90,10 @@ pub fn iv(take i: Int) -> Int {
 /// row `r` of SIGMA is entries `16 * r` to `16 * r + 15`. Rounds 10 and 11
 /// reuse rows 0 and 1, which `compress` does by indexing `round % 10`.
 ///
-/// Built fresh per call because v0 has no `const` arrays; `compress` calls it
-/// once per block, which is noise next to the 96 `g` calls that follow.
+/// v0 has no `const` arrays, so building this table is 160 pushes; that was
+/// a third of the cost of `compress`, which therefore spells the rows out as
+/// literal arguments to `round` instead, and the RFC 7693 and `hashlib`
+/// vectors below pin both.
 ///
 /// # Example
 /// ```tuo
@@ -159,6 +161,24 @@ pub fn g(mut v: Array[Int], take a: Int, take b: Int, take c: Int, take d: Int, 
     std::array::set(v, d, vd);
 }
 
+/// One round of F: the eight G calls, with message words taken in the order
+/// `s0` to `s15` — one row of SIGMA.
+///
+/// # Example
+/// ```tuo
+/// argon2::blake2b::round(v, m, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+/// ```
+pub fn round(mut v: Array[Int], in m: Array[Int], take s0: Int, take s1: Int, take s2: Int, take s3: Int, take s4: Int, take s5: Int, take s6: Int, take s7: Int, take s8: Int, take s9: Int, take s10: Int, take s11: Int, take s12: Int, take s13: Int, take s14: Int, take s15: Int) {
+    g(v, 0, 4, 8, 12, std::array::get(m, s0), std::array::get(m, s1));
+    g(v, 1, 5, 9, 13, std::array::get(m, s2), std::array::get(m, s3));
+    g(v, 2, 6, 10, 14, std::array::get(m, s4), std::array::get(m, s5));
+    g(v, 3, 7, 11, 15, std::array::get(m, s6), std::array::get(m, s7));
+    g(v, 0, 5, 10, 15, std::array::get(m, s8), std::array::get(m, s9));
+    g(v, 1, 6, 11, 12, std::array::get(m, s10), std::array::get(m, s11));
+    g(v, 2, 7, 8, 13, std::array::get(m, s12), std::array::get(m, s13));
+    g(v, 3, 4, 9, 14, std::array::get(m, s14), std::array::get(m, s15));
+}
+
 /// The compression function F (RFC 7693 §3.2): fold the sixteen-word message
 /// block `m` into the eight-word state `h`, where `counter` is the number of
 /// message bytes hashed so far including this block, and `last` marks the
@@ -188,20 +208,19 @@ pub fn compress(mut h: Array[Int], in m: Array[Int], take counter: Int, take las
         // Invert every bit of v[14]: xor with the all-ones word, which is -1.
         std::array::set(v, 14, std::array::get(v, 14) ^ (0 - 1));
     }
-    let s = sigma();
-    var round = 0;
-    while round < rounds() {
-        let base = (round % 10) * 16;
-        g(v, 0, 4, 8, 12, std::array::get(m, std::array::get(s, base)), std::array::get(m, std::array::get(s, base + 1)));
-        g(v, 1, 5, 9, 13, std::array::get(m, std::array::get(s, base + 2)), std::array::get(m, std::array::get(s, base + 3)));
-        g(v, 2, 6, 10, 14, std::array::get(m, std::array::get(s, base + 4)), std::array::get(m, std::array::get(s, base + 5)));
-        g(v, 3, 7, 11, 15, std::array::get(m, std::array::get(s, base + 6)), std::array::get(m, std::array::get(s, base + 7)));
-        g(v, 0, 5, 10, 15, std::array::get(m, std::array::get(s, base + 8)), std::array::get(m, std::array::get(s, base + 9)));
-        g(v, 1, 6, 11, 12, std::array::get(m, std::array::get(s, base + 10)), std::array::get(m, std::array::get(s, base + 11)));
-        g(v, 2, 7, 8, 13, std::array::get(m, std::array::get(s, base + 12)), std::array::get(m, std::array::get(s, base + 13)));
-        g(v, 3, 4, 9, 14, std::array::get(m, std::array::get(s, base + 14)), std::array::get(m, std::array::get(s, base + 15)));
-        round = round + 1;
-    }
+    // SIGMA's rows 0 to 9, then rows 0 and 1 again for rounds 10 and 11.
+    round(v, m, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    round(v, m, 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3);
+    round(v, m, 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4);
+    round(v, m, 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8);
+    round(v, m, 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13);
+    round(v, m, 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9);
+    round(v, m, 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11);
+    round(v, m, 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10);
+    round(v, m, 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5);
+    round(v, m, 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0);
+    round(v, m, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    round(v, m, 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3);
     i = 0;
     while i < 8 {
         std::array::set(h, i, std::array::get(h, i) ^ std::array::get(v, i) ^ std::array::get(v, i + 8));

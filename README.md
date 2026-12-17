@@ -61,8 +61,9 @@ ok    shallowflaws hash_password("testpassword") verifies at m=65536, t=3, p=4
 
 That hash was produced by `app/api/auth_utils.py` on 2026-09-14, salt and
 all, and `argon2::password::verify` accepts it — and rejects a
-one-character variation — at the production memory cost, in about three
-seconds of native code per verify.
+one-character variation — at the production memory cost, in about a second
+per verify as `run-tests.sh` builds it, and 0.13 s with `tuo --release`
+(see [Speed](#speed)).
 
 ### Status
 
@@ -81,12 +82,16 @@ seconds of native code per verify.
 
 Argon2 and BLAKE2b are defined over unsigned 64-bit words with wrapping
 addition. tuonelang's `Int` is a signed i64 whose `+` and `*` **trap** on
-overflow (ADR-0026), and whose `>>` is arithmetic. Every word operation the
-two RFCs use is therefore spelled out in `argon2::word`: addition through
-32-bit halves, a logical shift that masks after the first bit, and — the one
-Argon2 adds to BLAKE2b — a 32×32→64 multiply assembled from four 16-bit
-partial products so that no intermediate ever needs the sign bit. A word
-with its top bit set is simply a negative `Int` holding the right pattern.
+overflow (ADR-0026), and whose `>>` is arithmetic. A word with its top bit
+set is simply a negative `Int` holding the right pattern, and `as U64` keeps
+that pattern in every engine. So a logical shift is a cast to `U64` and
+back, and the 32×32→64 multiply Argon2 adds to BLAKE2b is one `U64`
+multiply, which cannot overflow. Addition is the hard case, because `U64`'s
+`+` traps too. `argon2::word::add64` clears the top bit of one operand and
+sets it on the other: a non-negative number plus a negative one cannot
+overflow. It then puts the top bit right with two xors. Argon2's own
+`a + b + 2·lo(a)·lo(b)` sums its three terms by 32-bit halves, where nothing
+comes near 2^63.
 
 ### What the specs pin that a comment cannot
 
@@ -129,6 +134,75 @@ empty password all fit, and `examples/argon2.tuo` asserts the rest natively:
 the three RFC tags, six interim block values, two multi-lane vectors, and
 the backend's hash. ADR-0020 draws the same line for PBKDF2's iteration
 count. `run-tests.sh` runs the oracle by default; it needs no network.
+
+### Speed
+
+`examples/argon2_bench.tuo` and `examples/argon2_bench.py` run the same
+workloads on the same inputs. Each prints a check of its result: the
+digest or tag in hex, the PHC string, or the verdict. Every check agrees.
+The `hash_password` line rehashes under the backend's own salt and
+reproduces its stored string. These are best-of-five times in
+microseconds, with the port and Python interleaved. The port was compiled
+with `tuo --release` from tuonelang `1ccbfd2`. The C is libargon2 as
+argon2-cffi-bindings 26.1.0 builds it, and hashlib for BLAKE2b, on CPython
+3.14.7, arm64.
+
+libargon2 runs one thread per lane, so at `p=4` argon2-cffi and passlib use
+four cores. The port uses one. The "C, one thread" column is libargon2
+restricted to one thread through `argon2.low_level.core`, the like-for-like
+number. "First port" is the code as first proven, before the speed work.
+
+| Workload | First port | Port | C, one thread | C, as the backend calls it |
+|---|---|---|---|---|
+| BLAKE2b-512, 64 bytes | 0.87 | 0.60 | 0.27 (hashlib) | |
+| BLAKE2b-512, 1 KiB | 5.53 | 3.34 | 0.90 (hashlib) | |
+| Argon2id, 8 KiB, t=1, p=1 | 94 | 55 | 23 | 23 |
+| Argon2id, RFC 9106 §5.3 (32 KiB, t=3, p=4) | 532 | **250** | 108 | 357 |
+| Argon2id, 1 MiB, t=3, p=4 | 8,805 | 1,871 | 1,162 | 672 |
+| `hash_password`, 64 MiB, t=3, p=4 | 575,185 | 131,617 | 91,429 | 26,387 (passlib) |
+| `verify_password`, 64 MiB, t=3, p=4 | 574,419 | 130,959 | | 25,334 (passlib) |
+
+The speed work made the backend's hash 4.4 times faster. Every check is
+unchanged. What it took:
+- **No allocation in the fill.** G had allocated about twenty small arrays
+  per block: copies of its two inputs, `R`, `Z`, and a 16-word array for
+  each of the sixteen applications of P. On this macOS, `free` reads the
+  clock, so allocation was 40% of the time. Now P keeps its sixteen
+  words in locals, the row pass reads `X ^ Y` straight out of the memory,
+  and the column pass writes its result straight back. One block of
+  scratch is allocated per segment.
+- **Cheaper words.** See [The 64-bit problem](#the-64-bit-problem). A shift
+  or a multiply is now one instruction, and `mix_add` about twelve.
+- **No overflow checks on indices.** Each row's and column's base index is
+  masked to 46 bits. LLVM can then see that adding a constant offset
+  never overflows, and drops the check.
+- **BLAKE2b without its table.** `compress` built SIGMA, 160 pushes, on
+  every call. The rounds now pass its rows as literals.
+
+The compiler did part of it. Measured interleaved against a mid-September
+`tuo`, tuonelang `41dc662` (pointer provenance kept in LLVM lowering) made
+every workload here 23 to 41% faster. `ab14b19` (the program optimized as a
+whole) took 3 to 5% off BLAKE2b, but made the 1 MiB and 64 MiB fills about
+3% slower. That is why the last three port numbers are higher than those
+measured at `8b36aea`.
+
+At the backend's cost the port is 1.4 times slower than libargon2 on one
+core. Most of the gap is addition. C adds two words in one instruction;
+here a wrapping add is six instructions and `mix_add` twelve, against
+C's four. The rest is bounds checks on array accesses, about one
+instruction in six. Both are language rules, not port choices. The
+constitution (§24) already promises named wrapping operations
+(`wrapping_add`), but their spelling is an open question and nothing
+implements them yet.
+
+Against the backend as it runs, a login costs 132 ms of one core instead
+of 26 ms on four, five times the wall-clock time. The core-time is
+closer, 132 ms against at most 106 ms, and under concurrent logins the four
+cores are shared anyway. The port fills its lanes in turn because
+`std::sync::par_map` passes each worker an `Int` and nothing else, so
+workers cannot share the memory (see below). Below a few hundred KiB the
+port is faster than the backend's call: at 32 KiB, starting four threads
+costs libargon2 more than the hash.
 
 ### What is deliberately not here
 
@@ -1666,6 +1740,8 @@ src/argon2/hash.tuo      the Argon2 operation (§3.2) and its parameters
 src/argon2/phc.tuo       the $argon2id$… string: encode, decode, verify
 src/argon2/password.tuo  shallowflaws's hash_password / verify_password
 examples/argon2.tuo      the native oracle (no network)
+examples/argon2_bench.tuo the port timed natively (--release)
+examples/argon2_bench.py  the same workloads with hashlib, argon2-cffi, and auth_utils.py
 
 src/redis/resp.tuo       RESP2: encode a command, parse a reply, say what is missing
 src/redis/command.tuo    the commands Celery and slowapi send, as bytes
