@@ -4,3 +4,7 @@ examples/s3_oracle.json
 examples/sentry_oracle.json
 examples/jinja_oracle.json
 examples/settings_oracle.json
+
+# Written by package commands (`tuo test`); nothing is pinned while tdg.toml has
+# no [dependencies]. Commit it once the package depends on something.
+tdg.lock
