@@ -1,0 +1,208 @@
+// examples/dns_bench — the dns port timed, natively.
+//
+//     tuo run --release examples/dns_bench.tuo src/dns/*.tuo src/std_bits.tuo src/std_str.tuo src/std_net.tuo
+//
+// The same workloads as examples/dns_bench.py, on the same bytes: one line
+// per workload with the best of several batches in nanoseconds per
+// operation, and a check of the result — the query's hex, the outcome and
+// address, the decoded name — which the Python side prints too, so a time
+// is only compared when the two computed the same thing.
+//
+// The live line asks 1.1.1.1 and needs UDP to port 53; it measures the
+// network far more than the port.
+
+module dns_bench;
+
+/// www.apple.com A, as 1.1.1.1 answered it on 2026-10-03: three CNAMEs,
+/// then the A — every owner name and target compressed. The Python side
+/// carries the same hex.
+fn apple_hex() -> Str {
+    "12348180000100040000000003777777056170706c6503636f6d0000010001c00c000500010000011e001a0d7777772d6170706c652d636f6d0176076161706c696d67c016c02b000500010000011e001b03777777056170706c6503636f6d07656467656b6579036e657400c051000500010000011e00190565363835380564736365390a616b616d616965646765c067c0780001000100000006000417d1d13d"
+}
+
+/// The A record's owner: a pointer to a pointer — two hops to decode.
+fn a_owner() -> Int {
+    145
+}
+
+fn nibble(take c: Int) -> Int {
+    if c >= 97 {
+        return c - 87;
+    }
+    c - 48
+}
+
+fn from_hex(in text: Str) -> String {
+    var out = std::string::empty();
+    var i = 0;
+    while i + 1 < std::str::len(text) {
+        std::string::push_byte(out, nibble(std::str::byte_at(text, i)) * 16 + nibble(std::str::byte_at(text, i + 1)));
+        i = i + 2;
+    }
+    out
+}
+
+fn digit(take v: Int) -> Int {
+    if v < 10 {
+        return v + 48;
+    }
+    v + 87
+}
+
+fn to_hex(in bytes: Str) -> String {
+    var out = std::string::empty();
+    var i = 0;
+    while i < std::str::len(bytes) {
+        let b = std::str::byte_at(bytes, i);
+        std::string::push_byte(out, digit(b >> 4));
+        std::string::push_byte(out, digit(b & 15));
+        i = i + 1;
+    }
+    out
+}
+
+/// `nanos` for `batch` operations, printed per operation to a tenth.
+fn report(in label: Str, take nanos: Int, take batch: Int, in check: Str) {
+    let tenths = nanos * 10 / batch;
+    var line = std::string::from_str(label);
+    std::str::push(line, "\t");
+    std::str::push_int(line, tenths / 10);
+    std::str::push(line, ".");
+    std::str::push_int(line, tenths % 10);
+    std::str::push(line, "\t");
+    std::str::push(line, check);
+    std::str::push(line, "\n");
+    let _ = std::rt::write_string(1, line);
+}
+
+fn query_of(in host: Str) -> String {
+    match dns::message::build_query(4660, host, dns::message::type_a()) {
+        Some { value } => value,
+        None => std::string::empty(),
+    }
+}
+
+/// The resolver's verdict on `msg` and, when it is ok, the first A — the
+/// words the Python side prints.
+fn verdict(in msg: Str) -> String {
+    let code = dns::resolver::classify(msg, 4660);
+    if code == dns::resolver::err_truncated() {
+        return std::string::from_str("truncated");
+    }
+    if code == dns::resolver::err_nxdomain() {
+        return std::string::from_str("nxdomain");
+    }
+    if code == dns::resolver::err_no_address() {
+        return std::string::from_str("no address");
+    }
+    if code != dns::resolver::ok() {
+        return std::string::from_str("server");
+    }
+    var out = std::string::from_str("ok ");
+    match dns::record::first_ipv4(msg) {
+        Some { value } => std::str::push(out, std::string::as_str(value)),
+        None => std::str::push(out, "?"),
+    }
+    out
+}
+
+fn decoded(in msg: Str, take at: Int) -> String {
+    match dns::name::decode(msg, at) {
+        Some { value } => value,
+        None => std::string::from_str("malformed"),
+    }
+}
+
+fn bench_build(in label: Str, in host: Str, take batch: Int, take reps: Int) {
+    var best = 9223372036854775807;
+    var check = std::string::empty();
+    var r = 0;
+    while r < reps {
+        let t0 = std::rt::now_nanos();
+        var i = 0;
+        while i < batch {
+            check = query_of(host);
+            i = i + 1;
+        }
+        let t1 = std::rt::now_nanos();
+        if t1 - t0 < best {
+            best = t1 - t0;
+        }
+        r = r + 1;
+    }
+    report(label, best, batch, std::string::as_str(to_hex(std::string::as_str(check))));
+}
+
+fn bench_classify(in label: Str, in msg: Str, take batch: Int, take reps: Int) {
+    var best = 9223372036854775807;
+    var check = std::string::empty();
+    var r = 0;
+    while r < reps {
+        let t0 = std::rt::now_nanos();
+        var i = 0;
+        while i < batch {
+            check = verdict(msg);
+            i = i + 1;
+        }
+        let t1 = std::rt::now_nanos();
+        if t1 - t0 < best {
+            best = t1 - t0;
+        }
+        r = r + 1;
+    }
+    report(label, best, batch, std::string::as_str(check));
+}
+
+fn bench_decode(in label: Str, in msg: Str, take at: Int, take batch: Int, take reps: Int) {
+    var best = 9223372036854775807;
+    var check = std::string::empty();
+    var r = 0;
+    while r < reps {
+        let t0 = std::rt::now_nanos();
+        var i = 0;
+        while i < batch {
+            check = decoded(msg, at);
+            i = i + 1;
+        }
+        let t1 = std::rt::now_nanos();
+        if t1 - t0 < best {
+            best = t1 - t0;
+        }
+        r = r + 1;
+    }
+    report(label, best, batch, std::string::as_str(check));
+}
+
+/// One lookup per rep, each on its own socket and with a fresh id, as
+/// `dns::resolver::lookup` does it.
+fn bench_live(in label: Str, in server: Str, in host: Str, take reps: Int) {
+    var best = 9223372036854775807;
+    var check = std::string::from_str("unreachable");
+    var r = 0;
+    while r < reps {
+        let t0 = std::rt::now_nanos();
+        let address = dns::resolver::lookup(server, host, 2000);
+        let t1 = std::rt::now_nanos();
+        if std::string::len(address) > 0 {
+            check = std::string::from_str("ok");
+            if t1 - t0 < best {
+                best = t1 - t0;
+            }
+        }
+        r = r + 1;
+    }
+    if best == 9223372036854775807 {
+        best = 0;
+    }
+    report(label, best, 1, std::string::as_str(check));
+}
+
+fn main() -> Int {
+    let reply = from_hex(apple_hex());
+    let msg = std::string::as_str(reply);
+    bench_build("build query www.example.com A", "www.example.com", 10000, 7);
+    bench_classify("classify + first A, www.apple.com reply", msg, 10000, 7);
+    bench_decode("decode name, two pointer hops", msg, a_owner(), 10000, 7);
+    bench_live("live: lookup example.com via 1.1.1.1", "1.1.1.1", "example.com", 10);
+    0
+}

@@ -1712,6 +1712,34 @@ than asserted:
 | `TC` is its own outcome | A truncated response is a *partial* one. Treating it as complete is how a resolver silently drops records — so it is reported, not ignored. |
 | `NXDOMAIN` is distinct from failure | It is a definitive answer. Retrying it asks a question already settled. |
 
+### Speed
+
+`examples/dns_bench.tuo` and `examples/dns_bench.py` run the same workloads
+on the same bytes. The reply is `www.apple.com A` as 1.1.1.1 answered it on
+2026-10-03: three CNAMEs, then the A, with every name compressed. Each line
+prints a check of its result: the query's hex, the outcome and address, or
+the decoded name. Every check agrees. The Python side times dnspython 2.8.0,
+which the backend carried until October 2026, and also a stdlib `struct`
+codec that walks the message exactly as the port does. The second column
+shows what Python itself costs, and the third what the library adds.
+These are best-of-three times in nanoseconds per operation, with the port
+and Python interleaved. The port was compiled with `tuo --release` from
+tuonelang `5eec11b` (tuonelang#482, LLVM 23). Python is CPython 3.15.3, on arm64.
+
+| Workload | Port | Python, stdlib codec | dnspython |
+|---|---|---|---|
+| build query `www.example.com A` | **156** | 568 | 16,354 |
+| classify + first A, `www.apple.com` reply | **230** | 1,420 | 101,576 |
+| decode a name, two pointer hops | **29** | 887 | 5,095 |
+| live: lookup `example.com` via 1.1.1.1 | 7.5 ms | 7.6 ms | 7.9 ms |
+
+The codec is 4 to 30 times faster than the same walk in Python, and 100 to
+440 times faster than dnspython, which builds a full `Message` of `RRset`s
+to read one address. None of that matters to a live lookup. The network
+round trip is about 7.5 ms on every side. For reference, `getaddrinfo`
+answers in about 150 µs from the system resolver's cache, a cache the port
+does not have (see below).
+
 ### What is deliberately not here
 
 `AAAA` and `CNAME` are parsed as types but not yet resolved to addresses;
@@ -1730,6 +1758,8 @@ src/dns/message.tuo      the 12-byte header and the packed flags word
 src/dns/record.tuo       the answer walk and A-record extraction
 src/dns/resolver.tuo     the effect boundary: sockets in, judgement pure
 examples/resolve.tuo     the live oracle (needs UDP to port 53)
+examples/dns_bench.tuo   the codec and a live lookup timed natively (--release)
+examples/dns_bench.py    the same workloads with a stdlib codec and dnspython
 
 src/argon2/word.tuo      64-bit words on a trapping Int; little-endian bytes
 src/argon2/blake2b.tuo   BLAKE2b (RFC 7693), unkeyed, any digest length
