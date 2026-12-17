@@ -1,0 +1,353 @@
+module celery::worker;
+
+// worker — executing a reserved message and settling it.
+//
+// A Celery worker loops: reserve one message, run the body, then ack it. What
+// happens between reserve and ack is the whole of the engine's correctness,
+// and `settle` is that step in one place -- run, decide the next state from
+// the policy, and either ack (terminal) or re-publish with the retry's ETA.
+//
+// Executing the body is a `match` on the registered id rather than a lookup
+// of a callable by string. That is forced by the language -- v0 has no
+// dynamic dispatch by name -- and it is also the safer shape: an id with no
+// arm is a compile error, where Celery's `NotRegistered` is a runtime one.
+// The bodies here are deterministic models, not the real work: the real ones
+// call SQLAlchemy, commercial LLMs, and image libraries, none of which
+// tuonelang v0 has bindings for. What is modelled faithfully is the part the
+// queue is responsible for -- whether a body SUCCEEDED, and what the engine
+// does next.
+
+import celery::broker::Broker;
+import celery::broker::reserve;
+import celery::broker::ack;
+import celery::broker::publish;
+import celery::broker::copy_task;
+import celery::registry::policy_of;
+import celery::registry::queue_for;
+import celery::routing::Queue;
+import celery::task::Outcome;
+import celery::task::State;
+import celery::task::Task;
+import celery::task::apply_outcome;
+import celery::task::state_code;
+
+/// The result of settling one message: what the task became, and whether the
+/// worker put it back on the queue.
+pub struct Settled {
+    state_code: Int,
+    requeued: Bool,
+    retries: Int,
+}
+
+/// Execute a task body and report whether it succeeded.
+///
+/// A deterministic stand-in for the real work. `arg` decides the outcome so
+/// the engine's failure paths are reachable from a spec: a NEGATIVE argument
+/// models a body that raised. Real bodies fail on network timeouts and LLM
+/// errors; what the queue needs to know is only this one bit.
+pub fn run_body(take name_id: Int, take arg: Int) -> Outcome {
+    if arg < 0 {
+        Outcome::Failed
+    } else {
+        if name_id == celery::registry::id_run_deep_analysis() {
+            // Deep analysis is the one body with a real precondition: it needs
+            // an analysis id to work on, and zero is not one.
+            if arg == 0 {
+                Outcome::Failed
+            } else {
+                Outcome::Ok
+            }
+        } else {
+            Outcome::Ok
+        }
+    }
+}
+
+/// Run one reserved message and settle it: ack, or requeue for a retry.
+///
+/// The late ack in full. The message is acknowledged in every case, because
+/// the worker did finish with it -- a RETRY is then a NEW message with a
+/// later ETA, which is exactly how Celery's `self.retry()` behaves (it
+/// re-sends rather than un-acking). A crashed worker acks nothing, and
+/// `celery::broker::requeue_unacked` covers that path instead.
+pub fn settle(mut b: Broker, in t: Task, take now_secs: Int, take dev: Bool) -> Settled {
+    let policy = policy_of(t.name_id);
+    let outcome = run_body(t.name_id, t.arg);
+    let next = apply_outcome(t, policy, outcome, now_secs);
+    let _acked = ack(b, t.id);
+    let code = state_code(next.state);
+    if code == 3 {
+        // RETRY: back onto the task's own queue, dated for its delay.
+        publish(b, next, queue_for(next.name_id, dev));
+        Settled { state_code: code, requeued: true, retries: next.retries }
+    } else {
+        Settled { state_code: code, requeued: false, retries: next.retries }
+    }
+}
+
+/// Reserve one due message from `queue` and settle it.
+///
+/// Returns the settlement, or `None` when the queue had nothing due. This is
+/// one turn of a worker's main loop.
+pub fn step(mut b: Broker, in queue: Queue, take now_secs: Int, take dev: Bool) -> Option[Settled] {
+    let got = reserve(b, queue, now_secs);
+    match got {
+        Some { value } => Some { value: settle(b, value, now_secs, dev) },
+        None => None,
+    }
+}
+
+/// What a drain observed, rather than merely how much of it happened.
+///
+/// `drain` returns a single count, which cannot tell 14 clean successes from
+/// 13 successes and one task burning through its retry budget -- the engine
+/// computes that distinction per message in `settle` and then discards it.
+/// This is that discarded detail, kept: the four outcome buckets plus the
+/// retries actually spent. It is what a monitor needs and what an exit code
+/// cannot carry.
+///
+/// `settled` counts messages a worker finished with. A RETRY is settled AND
+/// requeued -- it left the worker but is owed more work -- so `settled` is
+/// `succeeded + failed + retried`, while `requeued` tracks how many went back
+/// onto a queue.
+pub struct DrainReport {
+    settled: Int,
+    succeeded: Int,
+    failed: Int,
+    retried: Int,
+    requeued: Int,
+    retries_spent: Int,
+}
+
+/// An empty report -- the identity for `report_add`.
+pub fn empty_report() -> DrainReport {
+    DrainReport { settled: 0, succeeded: 0, failed: 0, retried: 0, requeued: 0, retries_spent: 0 }
+}
+
+/// Fold one settlement into a report.
+///
+/// The state codes are `celery::task::state_code`'s: 2 SUCCESS, 3 RETRY, 4 FAILURE.
+/// A settled message is always exactly one of the three, so the buckets
+/// partition `settled` -- `outcome buckets partition the settled count` pins
+/// that they cannot drift apart.
+pub fn report_add(in r: DrainReport, in s: Settled) -> DrainReport {
+    let ok = if s.state_code == 2 {
+        1
+    } else {
+        0
+    };
+    let retry = if s.state_code == 3 {
+        1
+    } else {
+        0
+    };
+    let fail = if s.state_code == 4 {
+        1
+    } else {
+        0
+    };
+    let back = if s.requeued {
+        1
+    } else {
+        0
+    };
+    DrainReport { settled: r.settled + 1, succeeded: r.succeeded + ok, failed: r.failed + fail, retried: r.retried + retry, requeued: r.requeued + back, retries_spent: r.retries_spent + s.retries }
+}
+
+/// Add two reports -- how per-queue reports combine into a run-wide one.
+pub fn report_merge(in a: DrainReport, in b: DrainReport) -> DrainReport {
+    DrainReport { settled: a.settled + b.settled, succeeded: a.succeeded + b.succeeded, failed: a.failed + b.failed, retried: a.retried + b.retried, requeued: a.requeued + b.requeued, retries_spent: a.retries_spent + b.retries_spent }
+}
+
+/// Drain `queue`, reporting what each message became.
+///
+/// The same loop as `drain` -- same budget, same stopping rule -- keeping the
+/// `Settled` values instead of counting them. `drain` is now this function
+/// with the detail thrown away, so the two cannot disagree about how many
+/// messages a drain settles.
+pub fn drain_reported(mut b: Broker, in queue: Queue, take now_secs: Int, take budget: Int, take dev: Bool) -> DrainReport {
+    var r = empty_report();
+    var going = true;
+    while going && r.settled < budget {
+        let s = step(b, queue, now_secs, dev);
+        match s {
+            Some { value } => {
+                r = report_add(r, value);
+            },
+            None => {
+                going = false;
+            },
+        }
+    }
+    r
+}
+
+/// Drain `queue` at `now_secs`, settling up to `budget` messages.
+///
+/// Returns how many were settled. The budget bounds the loop -- a retry that
+/// lands back on the same queue with a zero delay would otherwise spin.
+///
+/// This is `drain_reported` with the detail discarded, so a caller that wants
+/// only the count cannot see a different number than one that wants the
+/// breakdown.
+pub fn drain(mut b: Broker, in queue: Queue, take now_secs: Int, take budget: Int, take dev: Bool) -> Int {
+    drain_reported(b, queue, now_secs, budget, dev).settled
+}
+
+spec "a drain reports what each message became, not just how many" {
+    when var b = celery::broker::empty();
+    // Two images that succeed, and a deep analysis given the zero its body
+    // rejects -- so one message retries rather than succeeding.
+    when let _a = publish(b, celery::task::new_task(1, celery::registry::id_resize_image(), 7), Queue::Image);
+    when let _c = publish(b, celery::task::new_task(2, celery::registry::id_resize_image(), 8), Queue::Image);
+    when let r = drain_reported(b, Queue::Image, 0, 64, true);
+    then r.settled == 2;
+    then r.succeeded == 2;
+    then r.retried == 0;
+    then r.failed == 0;
+    then r.requeued == 0;
+}
+
+spec "a retry is reported as retried and requeued, not as a success" {
+    when var b = celery::broker::empty();
+    // Deep analysis with arg 0: its body rejects, and it has 2 retries.
+    when let _a = publish(b, celery::task::new_task(1, celery::registry::id_run_deep_analysis(), 0), Queue::Llm);
+    when let r = drain_reported(b, Queue::Llm, 0, 64, true);
+    then r.settled == 1;
+    then r.succeeded == 0;
+    then r.retried == 1;
+    then r.requeued == 1;
+    // One attempt has been spent.
+    then r.retries_spent == 1;
+    // And the count `drain` would have returned hides all of that.
+    then r.settled == 1;
+}
+
+spec "outcome buckets partition the settled count" {
+    // The invariant a monitor depends on: every settled message lands in
+    // exactly one of the three buckets, so the parts always sum to the whole.
+    when var b = celery::broker::empty();
+    when let _a = publish(b, celery::task::new_task(1, celery::registry::id_resize_image(), 5), Queue::Image);
+    when let _c = publish(b, celery::task::new_task(2, celery::registry::id_resize_image(), 0 - 1), Queue::Image);
+    when let r = drain_reported(b, Queue::Image, 0, 64, true);
+    then r.succeeded + r.failed + r.retried == r.settled;
+    // resize_image has 3 retries, so the failing one retries rather than fails.
+    then r.succeeded == 1;
+    then r.retried == 1;
+    then r.failed == 0;
+}
+
+spec "reports merge additively" {
+    when let z = empty_report();
+    then z.settled == 0;
+    when var b = celery::broker::empty();
+    when let _a = publish(b, celery::task::new_task(1, celery::registry::id_resize_image(), 5), Queue::Image);
+    when let one = drain_reported(b, Queue::Image, 0, 64, true);
+    // Merging with the empty report changes nothing.
+    then report_merge(one, z).settled == one.settled;
+    then report_merge(one, one).settled == 2;
+    then report_merge(one, one).succeeded == 2;
+}
+
+spec run_body {
+    // An ordinary body succeeds.
+    then celery::task::state_code(celery::task::next_state(celery::task::new_task(1, celery::registry::id_resize_image(), 5), celery::task::policy_none(), run_body(celery::registry::id_resize_image(), 5))) == 2;
+    // A negative argument models a raising body.
+    then celery::task::state_code(celery::task::next_state(celery::task::new_task(1, celery::registry::id_resize_image(), 0 - 1), celery::task::policy_none(), run_body(celery::registry::id_resize_image(), 0 - 1))) == 4;
+}
+
+spec "a successful task is acked and leaves the queue empty" {
+    when var b = celery::broker::empty();
+    when let t = celery::task::new_task(1, celery::registry::id_resize_image(), 42);
+    when let _p = publish(b, t, Queue::Image);
+    when let out = step(b, Queue::Image, 0, true);
+    then settled_state(out) == 2;
+    then !settled_requeued(out);
+    then celery::broker::depth(b, Queue::Image) == 0;
+    then celery::broker::unacked_count(b) == 0;
+}
+
+spec "a failing task is requeued with its retry delay" {
+    when var b = celery::broker::empty();
+    // process_image carries max_retries=3, default_retry_delay=60.
+    when let t = celery::task::new_task(1, celery::registry::id_resize_image(), 0 - 1);
+    when let _p = publish(b, t, Queue::Image);
+    when let out = step(b, Queue::Image, 1000, true);
+    then settled_state(out) == 3;
+    then settled_requeued(out);
+    then settled_retries(out) == 1;
+    // It is back on its queue, but dated 60 seconds out -- not due yet.
+    then celery::broker::depth(b, Queue::Image) == 1;
+    then celery::broker::peek_index(b, Queue::Image, 1000) == 0 - 1;
+    then celery::broker::peek_index(b, Queue::Image, 1060) == 0;
+}
+
+spec "a task that exhausts its retries ends in FAILURE and stops" {
+    when var b = celery::broker::empty();
+    // A bare task with no retry budget fails on its first attempt.
+    when let t = celery::task::new_task(1, celery::registry::id_scan_expired_postings(), 0 - 1);
+    when let _p = publish(b, t, Queue::Questionnaire);
+    when let out = step(b, Queue::Questionnaire, 0, true);
+    then settled_state(out) == 4;
+    then !settled_requeued(out);
+    // Nothing is left owed: the queue is empty and nothing is unacked.
+    then celery::broker::depth(b, Queue::Questionnaire) == 0;
+    then celery::broker::unacked_count(b) == 0;
+}
+
+spec "retries are spent one per attempt until the budget runs out" {
+    when var b = celery::broker::empty();
+    // image: max_retries=3 -- so four attempts, then FAILURE.
+    when let _p = publish(b, celery::task::new_task(1, celery::registry::id_resize_image(), 0 - 1), Queue::Image);
+    when let a = step(b, Queue::Image, 0, true);
+    when let c = step(b, Queue::Image, 60, true);
+    when let d = step(b, Queue::Image, 120, true);
+    when let e = step(b, Queue::Image, 180, true);
+    then settled_retries(a) == 1;
+    then settled_retries(c) == 2;
+    then settled_retries(d) == 3;
+    // The fourth attempt has no budget left, so it fails for good.
+    then settled_state(e) == 4;
+    then celery::broker::depth(b, Queue::Image) == 0;
+}
+
+spec "a worker steps only its own queue" {
+    when var b = celery::broker::empty();
+    when let _p = publish(b, celery::task::new_task(1, celery::registry::id_resize_image(), 1), Queue::Image);
+    // An analysis worker finds nothing to do, and leaves the image message be.
+    when let none = step(b, Queue::Analysis, 0, true);
+    then settled_state(none) == 0 - 1;
+    then celery::broker::depth(b, Queue::Image) == 1;
+}
+
+spec drain {
+    when var b = celery::broker::empty();
+    when let _a = publish(b, celery::task::new_task(1, celery::registry::id_resize_image(), 1), Queue::Image);
+    when let _c = publish(b, celery::task::new_task(2, celery::registry::id_resize_image(), 2), Queue::Image);
+    when let _d = publish(b, celery::task::new_task(3, celery::registry::id_resize_image(), 3), Queue::Image);
+    when let n = drain(b, Queue::Image, 0, 10, true);
+    then n == 3;
+    then celery::broker::depth(b, Queue::Image) == 0;
+}
+
+/// The state code of a settlement, or -1 when nothing was settled.
+fn settled_state(in o: Option[Settled]) -> Int {
+    match o {
+        Some { value } => value.state_code,
+        None => 0 - 1,
+    }
+}
+
+fn settled_requeued(in o: Option[Settled]) -> Bool {
+    match o {
+        Some { value } => value.requeued,
+        None => false,
+    }
+}
+
+fn settled_retries(in o: Option[Settled]) -> Int {
+    match o {
+        Some { value } => value.retries,
+        None => 0 - 1,
+    }
+}

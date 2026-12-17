@@ -5,7 +5,7 @@
 [roadmap](ROADMAP.md) sets, each proven by colocated specs against its
 published test vectors.
 
-Eighteen ports so far:
+Nineteen ports so far:
 
 | Port | Replaces | Proven by |
 |---|---|---|
@@ -27,10 +27,11 @@ Eighteen ports so far:
 | **`jinja`** — the template engine: inheritance, `if`/`elif`/`else`, expressions with filters, autoescaping with `Markup`, Jinja's whitespace rules | `jinja2`, `markupsafe` | 9 specs, and 100 renders of the backend's 30 email templates by Jinja2 3.1.6 reproduced byte for byte |
 | **`web`** — routing as Starlette does it, request models as data, Pydantic's lax validation, FastAPI's 422 body | `fastapi`, `pydantic`, `starlette`, `email-validator` (the request path) | 37 specs, and 107 responses captured from FastAPI 0.141 reproduced byte for byte — as a pure function, and again over a socket |
 | **`numpy`** — n-dimensional arrays in bool, int64, float32, and float64: broadcasting, NEP 50 promotion, elementwise arithmetic, `where`, `clip`, `round`, sums in numpy's own order, extrema, stable sorting, `take` | `numpy` (the questionnaire's float32 math) | 66 specs, and 488 expressions evaluated by numpy 2.5.3 reproduced bit for bit — every element's IEEE pattern, every exception's text |
+| **`celery`** — the job-queue engine: task states, `task_routes`, the eight-queue broker with ETAs and `acks_late`, retry policies, beat, workers on a thread pool, and a read-only monitoring API | `celery` (the engine; the broker is modelled in memory) | 57 specs, and a native oracle in which a pool of OS threads must reproduce the serial engine — see [docs/CELERY.md](docs/CELERY.md) |
 
 ```bash
 ./run-tests.sh          # front end, the specs, formatting, the native Argon2, X.509,
-                        # settings, rate-limit, inflate, zip, and numpy oracles, and the
+                        # settings, rate-limit, inflate, zip, numpy, and Celery oracles, and the
                         # HTTP, web, and TLS loopback oracles (no network)
 ./run-tests.sh --live   # also resolve real names over UDP, fetch from public HTTP servers,
                         # complete TLS 1.3 handshakes with three openssl s_server instances,
@@ -154,7 +155,7 @@ results. slowapi's rate limiter is a Lua script run by `EVALSHA`, plus
 RESP2 client with exactly those commands as typed builders, a parser for
 the `redis://` URLs the backend is configured by, and an effect boundary
 that reads each reply one socket read at a time under the parser's
-direction. It is the piece [`tuolang-celery`](../tuolang-celery) said it
+direction. It is the piece the [`celery`](docs/CELERY.md) port said it
 lacked: its broker is modelled in memory because there was no RESP client.
 
 ### Status
@@ -212,7 +213,7 @@ joining `dns::resolver` to it is a small future change. No RESP3 or
 it. No pipelining helper — `call` is one round trip, though `end_of` on a
 parsed reply is what a pipeline reader would loop on. No pub/sub. And no
 kombu message format: this is the transport, and the Celery message
-envelope on top of it belongs with `tuolang-celery`.
+envelope on top of it belongs with the `celery` port.
 
 ---
 
@@ -1732,6 +1733,18 @@ examples/numpy_bench.tuo the port timed natively (--release)
 examples/numpy_bench.py  the same workloads with numpy, and matching.py with torch
 examples/numpy_oracle.py numpy 2.5.3, recorded
 examples/numpy_fixture.py numpy_oracle.json to src/numpy/fixture.tuo
+
+src/celery/task.tuo      task states, outcomes, fixed and exponential backoff
+src/celery/routing.tuo   the eight queues and task_routes, exact before glob
+src/celery/broker.tuo    FIFO per queue, ETA gating, prefetch=1, acks_late
+src/celery/registry.tuo  the 14 task names, each policy transcribed from its decorator
+src/celery/beat.tuo      the 7-entry beat_schedule
+src/celery/worker.tuo    reserve, run, ack or requeue; the drain report
+src/celery/stats.tuo     per-queue and per-outcome snapshot, as JSON
+src/celery/api.tuo       /health, /stats, /jobs over TCP, every wait bounded
+src/celery/engine.tuo    the seeded workload, serial and on a thread pool
+examples/celery.tuo      the native oracle: the pool must match the serial engine
+examples/celery_serve.tuo the monitoring API on :8077
 
 src/ratelimit/item.tuo   limits: parse_many, repr, key_for, the fixed window's arithmetic
 src/ratelimit/memory.tuo MemoryStorage and the fixed window on it

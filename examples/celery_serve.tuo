@@ -1,0 +1,23 @@
+// examples/celery_serve — the Celery engine's monitoring API, served.
+//
+// A separate entrypoint from `examples/celery.tuo`, which is the acceptance
+// oracle and must stay a fast, terminating check:
+//
+//   tuo run src/celery/*.tuo examples/celery_serve.tuo
+//
+//   curl -s localhost:8077/stats | jq
+//   curl -s localhost:8077/jobs  | jq
+//
+// Bounded on both axes -- three requests, and a five-second accept timeout --
+// so it always terminates. Raise `max_requests` for a longer-lived server.
+
+module celery_serve;
+
+fn main() -> Int {
+    let served = celery::engine::serve_api(8077, 3);
+    if served > 0 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,28 @@
+// examples/celery — the acceptance oracle for the Celery engine.
+//
+// `celery::engine` drains the real fourteen-task workload two ways: queue by
+// queue on one thread, and through a pool of OS threads (`std::rt::par_map`).
+// The model is the oracle: the pool must reproduce the serial answer exactly,
+// and every one of the fourteen seeded messages must settle.
+//
+//   tuo run src/celery/*.tuo examples/celery.tuo   # exit 0 when they agree
+//
+// The monitoring API has its own entrypoint, `examples/celery_serve.tuo`, so
+// this one stays a fast, terminating comparison.
+
+module celery_check;
+
+/// Run the engine and report agreement between the serial and parallel paths.
+///
+/// Exits 0 only when the thread pool reproduces the serial engine's answer
+/// exactly. Any disagreement exits 1 -- the pool is never trusted over the
+/// model.
+fn main() -> Int {
+    let serial = celery::engine::serial_by_queue();
+    let parallel = celery::engine::parallel_run(4);
+    if serial == parallel && serial == 14 {
+        0
+    } else {
+        1
+    }
+}
